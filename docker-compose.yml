@@ -59,7 +59,9 @@ services:
     container_name: fruit-frontend
     ports:
       # 宿主机 4173 -> 容器 80，公网通过 http://服务器IP:4173 访问
+      # 同时映射 80：手机/微信里直接输 IP 不带端口时也能进，浏览器也不会自己补 https
       - "4173:80"
+      - "80:80"
     volumes:
       # 网关层审计日志落盘，供后端读取统计（只写 400/444 这类畸形请求，增长很慢）
       - ./logs/nginx:/var/log/nginx/audit
