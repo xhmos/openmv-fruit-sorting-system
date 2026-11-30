@@ -3,6 +3,13 @@ import { useUserStore } from '../store/user'
 
 const routes = [
   {
+    // 产品介绍页：对外公开，不登录也能看，作为网站的默认落地页
+    path: '/intro',
+    name: 'Intro',
+    component: () => import('../views/Intro.vue'),
+    meta: { title: '产品介绍', public: true },
+  },
+  {
     path: '/login',
     name: 'Login',
     component: () => import('../views/Login.vue'),
@@ -11,7 +18,8 @@ const routes = [
   {
     path: '/',
     component: () => import('../layout/index.vue'),
-    redirect: '/dashboard',
+    // 已登录直接进控制台，没登录先看介绍页，不要一上来就是登录框
+    redirect: () => (useUserStore().isLogin ? '/dashboard' : '/intro'),
     children: [
       {
         path: 'dashboard',
@@ -57,7 +65,7 @@ const routes = [
       },
     ],
   },
-  { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
+  { path: '/:pathMatch(.*)*', redirect: () => (useUserStore().isLogin ? '/dashboard' : '/intro') },
 ]
 
 const router = createRouter({
