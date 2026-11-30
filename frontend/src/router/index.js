@@ -18,8 +18,9 @@ const routes = [
   {
     path: '/',
     component: () => import('../layout/index.vue'),
-    // 已登录直接进控制台，没登录先看介绍页，不要一上来就是登录框
-    redirect: () => (useUserStore().isLogin ? '/dashboard' : '/intro'),
+    // 不管有没有登录，从根地址进来都先看产品介绍页；
+    // 登录态不做任何清理，介绍页顶部按钮会自动变成「返回控制台」
+    redirect: '/intro',
     children: [
       {
         path: 'dashboard',
@@ -65,7 +66,7 @@ const routes = [
       },
     ],
   },
-  { path: '/:pathMatch(.*)*', redirect: () => (useUserStore().isLogin ? '/dashboard' : '/intro') },
+  { path: '/:pathMatch(.*)*', redirect: '/intro' },
 ]
 
 const router = createRouter({

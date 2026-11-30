@@ -11,6 +11,7 @@
           <button class="link" @click="scrollTo('features')">核心功能</button>
           <button class="link" @click="scrollTo('flow')">工作流程</button>
           <button class="link" @click="scrollTo('stack')">技术栈</button>
+          <button class="link" @click="scrollTo('repo')">开源地址</button>
         </nav>
         <div class="nav-actions">
           <a class="ghost" :href="REPO_URL" target="_blank" rel="noreferrer">GitHub</a>
@@ -45,7 +46,9 @@
             </button>
             <button class="btn-ghost" @click="scrollTo('features')">先看看能做什么</button>
           </div>
-          <p class="hint">介绍页无需登录即可浏览，进入控制台才需要账号</p>
+          <p class="hint">
+            {{ store.isLogin ? '你已保持登录状态，直接返回控制台就能继续用' : '介绍页无需登录即可浏览，进入控制台才需要账号' }}
+          </p>
 
           <div class="facts">
             <div class="fact">
@@ -116,6 +119,35 @@
       </div>
       <div class="tags">
         <span v-for="t in stack" :key="t">{{ t }}</span>
+      </div>
+    </section>
+
+    <!-- 开源仓库 -->
+    <section id="repo" class="section section-alt">
+      <div class="section-head">
+        <h2>源码在 GitHub 上</h2>
+        <p>后端、前端、OpenMV 采集脚本和部署文件都在同一个仓库里，可以照着搭一套。</p>
+      </div>
+
+      <div class="repo-card">
+        <div class="repo-left">
+          <div class="repo-avatar">
+            <svg viewBox="0 0 16 16" class="repo-avatar-svg" aria-hidden="true">
+              <path
+                d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.6 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
+              ></path>
+            </svg>
+          </div>
+          <div class="repo-info">
+            <h3>xhmos / openmv-fruit-sorting-system</h3>
+            <p>Flask 后端 · Vue3 前端 · OpenMV MicroPython 脚本 · Docker 部署配置</p>
+            <a class="repo-url" :href="REPO_URL" target="_blank" rel="noreferrer">{{ REPO_URL }}</a>
+          </div>
+        </div>
+        <a class="btn-primary repo-btn" :href="REPO_URL" target="_blank" rel="noreferrer">
+          打开仓库
+          <span class="arrow">↗</span>
+        </a>
       </div>
     </section>
 
@@ -722,6 +754,80 @@ h2 {
   background: #e9f2ff;
 }
 
+/* ---------------- 开源仓库 ---------------- */
+.repo-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 26px 28px;
+  background: #ffffff;
+  border: 1px solid #e3ebf7;
+  border-radius: 16px;
+  box-shadow: 0 10px 30px rgba(16, 44, 82, 0.06);
+}
+
+.repo-left {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+}
+
+.repo-avatar {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0b1a33;
+}
+
+.repo-avatar-svg {
+  width: 24px;
+  height: 24px;
+  fill: #ffffff;
+}
+
+.repo-info {
+  min-width: 0;
+}
+
+.repo-info h3 {
+  margin: 0 0 6px;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: #10233d;
+}
+
+.repo-info p {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: #6b7f99;
+}
+
+.repo-url {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 13px;
+  color: var(--el-color-primary);
+  text-decoration: none;
+  word-break: break-all;
+  border-bottom: 1px dashed rgba(64, 128, 255, 0.4);
+}
+
+.repo-url:hover {
+  color: #1f5fd6;
+  border-bottom-color: rgba(31, 95, 214, 0.7);
+}
+
+.repo-btn {
+  flex: 0 0 auto;
+  text-decoration: none;
+}
+
 /* ---------------- 结尾 ---------------- */
 .cta {
   background: linear-gradient(135deg, #0f2744, #16395f 60%, #1b4a7a);
@@ -814,6 +920,17 @@ h2 {
   .nav-inner {
     padding: 0 14px;
     height: 58px;
+  }
+
+  .repo-card {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 18px;
+  }
+
+  .repo-btn {
+    width: 100%;
+    justify-content: center;
   }
 
   .brand-name {
