@@ -37,11 +37,24 @@ request.interceptors.response.use(
     const msg = (body && body.msg) || ''
 
     if (status === 401) {
+      // 登录接口自己的 401 是「账号或密码错误」，不是登录过期：
+      // 不清缓存、不跳转，只把后端给的原因提示出来
+      if ((error.config?.url || '').includes('/api/auth/login')) {
+        ElMessage.error(msg || '账号或密码错误')
+        return Promise.reject(error)
+      }
+
       localStorage.removeItem('token')
       localStorage.removeItem('userInfo')
+      // 关键：只清 localStorage 是不够的。Pinia 内存里还留着旧 token，
+      // 路由守卫读到的仍是「已登录」，会把刚被踢下线的用户又送回主界面，
+      // 于是出现「显示未登录却停在第一个界面」。这里发事件让 store 同步清空。
+      window.dispatchEvent(new CustomEvent('app:unauthorized'))
+
       if (!window.location.hash.startsWith('#/login')) {
         ElMessage.error(msg || '登录已过期，请重新登录')
-        window.location.href = `${window.location.origin}/#/login`
+        // 改 hash 不会重建 Pinia，但上面已经清了 store，守卫会正确停在登录页
+        window.location.hash = '#/login'
       }
     } else if (status === 403) {
       ElMessage.error(msg || '没有权限执行该操作')

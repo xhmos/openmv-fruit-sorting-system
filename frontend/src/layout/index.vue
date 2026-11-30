@@ -163,6 +163,13 @@ watch(
 onMounted(() => {
   syncViewport()
   window.addEventListener('resize', syncViewport)
+
+  // 有令牌但没有用户信息（例如只清了本地缓存里的 userInfo），补一次查询，
+  // 否则整站会显示成「操作员 ?」，管理员菜单也会消失。
+  // 令牌真的失效时，这个请求会 401，由拦截器统一踢回登录页。
+  if (store.token && !store.userInfo) {
+    store.refreshMe().catch(() => {})
+  }
 })
 
 onBeforeUnmount(() => {
