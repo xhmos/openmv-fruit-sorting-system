@@ -138,7 +138,7 @@
         <div v-if="camMode === 'camera'" class="video-box">
           <div class="video-head">
             <span class="video-title">录像文件</span>
-            <span class="cam-hint">在 backend\uploads\videos\ 下，删了就没了</span>
+            <span class="cam-hint">在 backend/uploads/videos 下，删了就没了；超过清理周期的会自动删掉</span>
             <el-button size="small" text type="primary" @click="loadVideos">刷新</el-button>
           </div>
 
