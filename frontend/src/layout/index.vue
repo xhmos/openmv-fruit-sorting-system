@@ -37,6 +37,10 @@
           <el-icon><Lock /></el-icon>
           <template #title>安全中心</template>
         </el-menu-item>
+        <el-menu-item v-if="store.isAdmin" index="/operations">
+          <el-icon><Document /></el-icon>
+          <template #title>操作日志</template>
+        </el-menu-item>
         <el-menu-item v-if="store.isAdmin" index="/user">
           <el-icon><UserFilled /></el-icon>
           <template #title>用户管理</template>
@@ -107,6 +111,7 @@ import {
   SetUp,
   Connection,
   Lock,
+  Document,
   UserFilled,
   User,
   Fold,

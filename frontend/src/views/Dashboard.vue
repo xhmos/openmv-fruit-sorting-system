@@ -13,6 +13,16 @@
               <el-tag :type="socketOnline ? 'success' : 'info'" size="small" effect="dark">
                 {{ socketOnline ? '实时推送已连接' : '推送未连接' }}
               </el-tag>
+              <!-- 板子还活着吗：超过 120 秒没收到任何上报就标红，避免"人在别处，屏上还在跑" -->
+              <el-tag
+                :type="deviceState.online ? 'success' : deviceState.never ? 'info' : 'danger'"
+                size="small"
+                effect="dark"
+                class="device-tag"
+                :title="deviceState.last_seen ? '最后上报：' + deviceState.last_seen + (deviceState.last_ip ? '（' + deviceState.last_ip + '）' : '') : '还没有任何设备上报'"
+              >
+                {{ deviceTagText }}
+              </el-tag>
               <el-button text size="small" @click="reloadStream">重连画面</el-button>
             </div>
           </div>
@@ -269,6 +279,23 @@ const lastFrameAt = ref(null)
 const socketOnline = ref(false)
 const streamUrl = ref('')
 const imageError = ref(false)
+
+// 设备在线状态：板端每推一帧或上报一条结果，后端就把时间记下来
+const deviceState = ref({
+  online: false,
+  never: true,
+  ago_text: '暂无设备上报',
+  last_seen: '',
+  last_ip: '',
+})
+let deviceTimer = null
+
+const deviceTagText = computed(() => {
+  const s = deviceState.value
+  if (s.online) return '设备在线'
+  if (s.never) return '暂无设备上报'
+  return '设备离线 · ' + s.ago_text
+})
 
 // 摄像头直连（后端采集服务）
 const camMode = ref('camera') // camera=后端直连摄像头，device=等设备端上传
@@ -573,6 +600,15 @@ function goRecord() {
   router.push('/record')
 }
 
+async function pollDeviceState() {
+  try {
+    const res = await deviceApi.status()
+    if (res?.data) deviceState.value = res.data
+  } catch (e) {
+    // 轮询失败不弹提示，避免断网时刷屏；标签保持上一次的状态
+  }
+}
+
 function onResize() {
   if (chart) chart.resize()
 }
@@ -580,6 +616,10 @@ function onResize() {
 onMounted(async () => {
   bindSocket()
   window.addEventListener('resize', onResize)
+
+  // 设备在线状态：进来问一次，之后 10 秒刷新（判定阈值是 120 秒，太频繁没必要）
+  pollDeviceState()
+  deviceTimer = setInterval(pollDeviceState, 10000)
 
   // 先问一次采集状态：没在跑就不再挂一个永远没画面的流
   await pollCamera()
@@ -594,6 +634,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  if (deviceTimer) {
+    clearInterval(deviceTimer)
+    deviceTimer = null
+  }
   if (camTimer) {
     clearInterval(camTimer)
     camTimer = null

@@ -13,11 +13,11 @@
 from datetime import datetime, timedelta
 
 from flask import Blueprint, current_app, jsonify, request
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 
 from config import Config
 from extensions import db
-from models import SecurityEvent, User
+from models import OperationLog, SecurityEvent, User
 from utils.security import admin_required, write_operation_log
 from utils.security_guard import EVENT_META, event_label, event_severity
 
@@ -404,3 +404,60 @@ def purge_events():
     db.session.commit()
 
     return jsonify(code=0, msg=f"已清理 {deleted} 条", data={"deleted": deleted})
+
+
+# ---------------------------------------------------------------- 5. 操作日志
+@security_bp.get("/operations")
+@admin_required
+def list_operations():
+    """
+    操作日志：「自己人干了什么」。
+
+    和安全事件是两个方向——
+        /events      外面的人想干什么（扫路径、撞密码、越权尝试）
+        /operations  自己人干了什么（改参数、删记录、重置密码、清理日志）
+
+    数据来自 operation_log 表，写入靠 utils/security.py 的 write_operation_log，
+    跟业务事务一起提交，所以业务失败不会留下假日志。
+    """
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        page_size = min(MAX_PAGE_SIZE, max(1, int(request.args.get("page_size", 20))))
+    except (TypeError, ValueError):
+        return jsonify(code=400, msg="分页参数不合法"), 400
+
+    days = _days()
+    start = _start_of(days)
+    stmt = db.select(OperationLog).where(OperationLog.create_time >= start)
+
+    username = (request.args.get("username") or "").strip()[:50]
+    if username:
+        stmt = stmt.where(OperationLog.username == username)
+
+    keyword = (request.args.get("keyword") or "").strip()[:50]
+    if keyword:
+        like = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                OperationLog.action.like(like),
+                OperationLog.target.like(like),
+                OperationLog.detail.like(like),
+                OperationLog.username.like(like),
+            )
+        )
+
+    stmt = stmt.order_by(OperationLog.create_time.desc(), OperationLog.id.desc())
+    page_obj = db.paginate(stmt, page=page, per_page=page_size, error_out=False)
+
+    return jsonify(
+        code=0,
+        msg="ok",
+        data={
+            "items": [r.to_dict() for r in page_obj.items],
+            "total": page_obj.total,
+            "page": page,
+            "page_size": page_size,
+            "pages": page_obj.pages,
+            "days": days,
+        },
+    )

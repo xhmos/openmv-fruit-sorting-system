@@ -10,6 +10,7 @@ from config import Config
 from extensions import db, socketio
 from models import SavedDevice, SortRecord
 from services.camera_service import camera_service
+from services.device_state import build_status, touch
 from utils.security import (
     admin_required,
     decode_token,
@@ -78,6 +79,9 @@ def report():
     db.session.add(record)
     db.session.commit()
 
+    # 记一笔设备心跳：看板靠这个判断板子还在不在
+    touch("report", request.remote_addr or "")
+
     payload = record.to_dict()
     payload["img_url"] = f"/uploads/{img_path}" if img_path else ""
 
@@ -102,6 +106,9 @@ def upload_frame():
     os.makedirs(LIVE_DIR, exist_ok=True)
     src = os.path.join(Config.UPLOAD_FOLDER, path_or_msg)
     os.replace(src, LIVE_FILE)  # 原子替换，读端不会读到半个文件
+
+    # 帧上传也算心跳：板子只推画面不出结果时，也能看到它在线
+    touch("frame", request.remote_addr or "")
 
     socketio.emit("live_frame", {"ts": int(time.time() * 1000)})
     return jsonify(code=0, msg="ok")
@@ -143,6 +150,26 @@ def stream():
         mimetype="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@device_bp.get("/status")
+@login_required
+def device_status():
+    """
+    设备在线状态。
+
+    判定口径：最近一次「识别结果上报」或「实时帧上传」距今不超过
+    DEVICE_OFFLINE_SECONDS（默认 120 秒）就算在线。
+    进程内存里没有记录时（比如刚重启），用数据库最后一条分拣记录兜底，
+    避免重启后看板显示「从未收到设备数据」。
+    """
+    db_last_ts = 0.0
+    last = db.session.query(SortRecord).order_by(SortRecord.id.desc()).first()
+    if last is not None and last.create_time is not None:
+        db_last_ts = last.create_time.timestamp()
+
+    data = build_status(Config.DEVICE_OFFLINE_SECONDS, db_last_ts)
+    return jsonify(code=0, msg="ok", data=data)
 
 
 @device_bp.get("/latest")

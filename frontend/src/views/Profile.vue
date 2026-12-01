@@ -111,6 +111,61 @@
               </ul>
             </el-tab-pane>
 
+            <!-- 修改密码 -->
+            <el-tab-pane label="修改密码" name="password">
+              <el-alert
+                type="warning"
+                :closable="false"
+                show-icon
+                title="改完会自动退出登录"
+                description="令牌是签发式（JWT），改密码不会让已经发出去的令牌立刻失效，所以改完请你用新密码重新登录一次。"
+                class="guide-alert"
+              />
+
+              <el-form :model="pwdForm" label-width="96px" class="pwd-form" @submit.prevent>
+                <el-form-item label="当前密码">
+                  <el-input
+                    v-model="pwdForm.old_password"
+                    type="password"
+                    show-password
+                    placeholder="请输入当前密码"
+                    autocomplete="current-password"
+                  />
+                </el-form-item>
+                <el-form-item label="新密码">
+                  <el-input
+                    v-model="pwdForm.new_password"
+                    type="password"
+                    show-password
+                    placeholder="6-64 位，不能和当前密码相同"
+                    autocomplete="new-password"
+                  />
+                </el-form-item>
+                <el-form-item label="确认新密码">
+                  <el-input
+                    v-model="pwdForm.confirm"
+                    type="password"
+                    show-password
+                    placeholder="再输入一次新密码"
+                    autocomplete="new-password"
+                  />
+                </el-form-item>
+                <el-form-item>
+                  <el-button type="primary" :loading="pwdLoading" @click="submitPassword">
+                    确认修改
+                  </el-button>
+                  <el-button @click="resetPwdForm">清空</el-button>
+                </el-form-item>
+              </el-form>
+
+              <el-divider content-position="left">注意</el-divider>
+              <ul class="guide-list">
+                <li>原密码连续输错会被安全中心记为「未授权访问」事件，方便事后追查。</li>
+                <li>管理员也可以在「用户管理」里重置其他人的密码，适合忘记密码的情况。</li>
+                <li>改完密码后，旧密码立即失效，其他设备上的登录会在令牌过期后被踢下线。</li>
+              </ul>
+            </el-tab-pane>
+
             <!-- 关于系统 -->
             <el-tab-pane label="关于系统" name="about">
               <el-descriptions :column="2" border size="small">
@@ -178,6 +233,52 @@ const initial = computed(() => (info.username || '?').slice(0, 1).toUpperCase())
 const avatarSrc = computed(() => (info.avatar ? uploadUrl(info.avatar) : ''))
 const fileInput = ref(null)
 const uploading = ref(false)
+
+// 自助改密码
+const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
+const pwdLoading = ref(false)
+
+function resetPwdForm() {
+  pwdForm.old_password = ''
+  pwdForm.new_password = ''
+  pwdForm.confirm = ''
+}
+
+async function submitPassword() {
+  if (!pwdForm.old_password) {
+    ElMessage.warning('请输入当前密码')
+    return
+  }
+  if (pwdForm.new_password.length < 6 || pwdForm.new_password.length > 64) {
+    ElMessage.warning('新密码长度需在 6-64 位之间')
+    return
+  }
+  if (pwdForm.new_password === pwdForm.old_password) {
+    ElMessage.warning('新密码不能和当前密码相同')
+    return
+  }
+  if (pwdForm.new_password !== pwdForm.confirm) {
+    ElMessage.warning('两次输入的新密码不一致')
+    return
+  }
+
+  pwdLoading.value = true
+  try {
+    await authApi.changePassword({
+      old_password: pwdForm.old_password,
+      new_password: pwdForm.new_password,
+    })
+    ElMessage.success('密码已修改，请用新密码重新登录')
+    resetPwdForm()
+    // 令牌还带着旧密码签出来的身份，稳妥做法是直接退出，让人重新登一次
+    store.clear()
+    window.location.hash = '#/login'
+  } catch (e) {
+    // 原密码错、格式不对等提示由请求拦截器统一弹出
+  } finally {
+    pwdLoading.value = false
+  }
+}
 
 // 默认展开第一节，其余折叠，避免一进来就是一屏文字
 const activeBlocks = ref(['login'])

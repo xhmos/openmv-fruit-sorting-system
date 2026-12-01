@@ -102,6 +102,62 @@ def cleanup_old_images(retention_days=None, max_files=None):
     return {"scanned": len(items), "deleted": len(removed), "cleared_rows": cleared}
 
 
+VIDEO_SUBDIR = "videos"
+VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv")
+
+
+def cleanup_old_videos(retention_days=None, max_files=None):
+    """
+    清理摄像头直连模式产生的录像。
+
+    图片有 90 天/2000 张双阈值，但录像之前完全没人管：
+    开一次录像就是几十 MB，运行几个月能把磁盘吃满。
+    录像不写数据库，所以这里只删文件，不需要回写任何字段。
+    """
+    days = Config.VIDEO_RETENTION_DAYS if retention_days is None else retention_days
+    limit = Config.VIDEO_MAX_FILES if max_files is None else max_files
+
+    folder = os.path.join(Config.UPLOAD_FOLDER, VIDEO_SUBDIR)
+    if not os.path.isdir(folder):
+        return {"scanned": 0, "deleted": 0}
+
+    items = []
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path) or not name.lower().endswith(VIDEO_EXTS):
+            continue
+        try:
+            items.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+
+    removed = 0
+    # 1) 超过保留天数
+    if days > 0:
+        deadline = time.time() - days * 86400
+        for mtime, path in items:
+            if mtime < deadline:
+                try:
+                    os.remove(path)
+                    removed += 1
+                except OSError as err:
+                    logger.warning("删除过期录像失败 %s：%s", path, err)
+
+    # 2) 数量超限，从最旧的开始删
+    left = sorted([it for it in items if os.path.isfile(it[1])], key=lambda it: it[0])
+    if limit > 0:
+        for _, path in left[: max(0, len(left) - limit)]:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError as err:
+                logger.warning("删除超量录像失败 %s：%s", path, err)
+
+    if removed:
+        logger.info("录像清理完成：删除 %d 个（保留 %d 天 / 最多 %d 个）", removed, days, limit)
+    return {"scanned": len(items), "deleted": removed}
+
+
 def cleanup_security_events(retention_days=None):
     """
     删除过期的安全事件。攻击记录属于「侦察情报」，留太久反而占空间、
@@ -137,6 +193,10 @@ def start_cleanup_thread(app, interval_hours=24):
                     cleanup_old_images()
                 except Exception:
                     logger.exception("图片清理任务异常")
+                try:
+                    cleanup_old_videos()
+                except Exception:
+                    logger.exception("录像清理任务异常")
                 try:
                     cleanup_security_events()
                 except Exception:

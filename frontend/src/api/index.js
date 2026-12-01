@@ -8,6 +8,8 @@ export const authApi = {
   // 头像：FormData 里字段名必须是 file；不要手动设 Content-Type，让浏览器自己带 boundary
   uploadAvatar: (formData) => request.post('/api/auth/avatar', formData, { timeout: 30000 }),
   resetAvatar: () => request.delete('/api/auth/avatar'),
+  // 自助改密码：必须带原密码，改完前端要重新登录
+  changePassword: (data) => request.post('/api/auth/password', data),
 }
 
 // 分拣记录
@@ -29,6 +31,8 @@ export const securityApi = {
   checklist: () => request.get('/api/security/checklist'),
   // 清理历史（默认 90 天前）
   purge: (days = 90) => request.delete('/api/security/events', { params: { days } }),
+  // 操作日志：自己人干了什么（改参数、删记录、重置密码），和上面的攻击事件是两个方向
+  operations: (params) => request.get('/api/security/operations', { params }),
 }
 
 // 识别参数
@@ -86,6 +90,9 @@ export const deviceApi = {
   // 录像文件：直接扫 uploads/videos 目录，没有单独建表
   videoList: () => request.get('/api/device/videos'),
   deleteVideo: (name) => request.delete(`/api/device/videos/${encodeURIComponent(name)}`),
+
+  // 设备在线状态（板端最后上报时间 + 是否离线），看板每 10 秒轮询一次
+  status: () => request.get('/api/device/status'),
 }
 
 // 模型训练（真实图片）：上传样本、划分、训练、转 TFLite

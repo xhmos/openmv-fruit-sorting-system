@@ -98,6 +98,16 @@ class Config:
     # 安全事件保留天数，超出的由每日清理线程删除
     SECURITY_EVENT_KEEP_DAYS = int(os.getenv("SECURITY_EVENT_KEEP_DAYS", "90"))
 
+    # ---------- 设备在线判定 ----------
+    # 超过这么多秒没有任何上报（分拣结果或实时帧），就在看板上标成离线。
+    # 板端默认 5 秒一帧，120 秒足够容忍几次网络抖动。
+    DEVICE_OFFLINE_SECONDS = int(os.getenv("DEVICE_OFFLINE_SECONDS", "120"))
+
+    # ---------- 录像保留 ----------
+    # 摄像头直连模式的录像文件没人主动删，靠清理线程按天数和数量兜底
+    VIDEO_RETENTION_DAYS = int(os.getenv("VIDEO_RETENTION_DAYS", "30"))
+    VIDEO_MAX_FILES = int(os.getenv("VIDEO_MAX_FILES", "300"))
+
     # ---------- 首次启动自动创建的管理员 ----------
     DEFAULT_ADMIN_USER = os.getenv("DEFAULT_ADMIN_USER", "admin")
     DEFAULT_ADMIN_PASSWORD = os.getenv("DEFAULT_ADMIN_PASSWORD", "admin123")

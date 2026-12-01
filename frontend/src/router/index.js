@@ -59,6 +59,13 @@ const routes = [
         meta: { title: '安全中心', admin: true },
       },
       {
+        // 操作日志：自己人干了什么（改参数、删记录、重置密码）
+        path: 'operations',
+        name: 'Operations',
+        component: () => import('../views/OperationLog.vue'),
+        meta: { title: '操作日志', admin: true },
+      },
+      {
         path: 'profile',
         name: 'Profile',
         component: () => import('../views/Profile.vue'),
