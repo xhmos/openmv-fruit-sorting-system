@@ -143,3 +143,11 @@ class Config:
     # 回滚方式：WRITE_BATCH_SIZE=1、WRITE_BATCH_MS=0，等价于逐条写。
     WRITE_BATCH_SIZE = int(os.getenv("WRITE_BATCH_SIZE", "100"))
     WRITE_BATCH_MS = int(os.getenv("WRITE_BATCH_MS", "200"))
+
+    # ---------- 统计结果缓存（M6） ----------
+    # /api/record/stats 每次请求要做 4 组聚合（今日总数、今日良品、趋势分桶、品种分布），
+    # 看板每收到一条推送就刷新一次，不缓存的话数据库会被自己刷死。
+    # 5 分钟太长（演示时「刚分拣的果子没算进去」会被追问），默认 60 秒：
+    # 配合前端「快照 + 增量合并」，数字不会倒退，最多晚 1 分钟计入。
+    # 回滚方式：STATS_CACHE_TTL=0，直接查库。
+    STATS_CACHE_TTL = int(os.getenv("STATS_CACHE_TTL", "60"))

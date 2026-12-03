@@ -185,13 +185,20 @@
         <template #header>
           <div class="panel-head">
             <span class="panel-title">分拣趋势与良品率</span>
+            <el-tooltip
+              class="stat-hint-wrap"
+              content="统计接口走 1 分钟缓存：刚分拣的记录会先在页面上本地累加，最多 1 分钟后与服务端对齐，数字不会往回跳"
+              placement="top"
+            >
+              <el-tag size="small" effect="plain" type="info" class="stat-hint">准实时</el-tag>
+            </el-tooltip>
             <el-radio-group v-model="days" size="small" @change="loadStats">
               <el-radio-button :value="1">今日</el-radio-button>
               <el-radio-button :value="7">近 7 天</el-radio-button>
             </el-radio-group>
           </div>
         </template>
-        <div ref="chartRef" class="chart"></div>
+        <div ref="chartRef" v-loading="statsInit" class="chart"></div>
       </el-card>
 
       <el-card class="panel list-panel" shadow="never">
@@ -294,8 +301,15 @@ let refreshTimer = null
 
 const days = ref(1)
 const summary = ref({ today_total: 0, today_good: 0, today_bad: 0, good_rate: 0 })
+// 统计接口带缓存：首屏拉第一次时给图表一个骨架，之后静默刷新
+const statsInit = ref(true)
 const trend = ref({ labels: [], total: [], good: [], rate: [] })
 const byType = ref([])
+
+// 「快照 + 增量」合并用：记录最早一条还没被服务端快照计入的推送
+let pendingAt = 0
+let pendingTotal = 0
+let pendingGood = 0
 const recent = ref([])
 const latest = ref(null)
 const lastFrameAt = ref(null)
@@ -510,12 +524,36 @@ async function removeVideo(v) {
 }
 
 async function loadStats() {
-  const res = await recordApi.stats(days.value)
-  summary.value = res.data.summary
-  trend.value = res.data.trend
-  byType.value = res.data.by_type || []
-  await nextTick()
-  renderChart()
+  try {
+    const res = await recordApi.stats(days.value)
+    const d = res.data || {}
+    const snap = Number(d.snapshot_ts || 0)
+    const s = { ...(d.summary || {}) }
+
+    // 服务端快照比「最早的未计入推送」还旧 → 说明有几条还在缓存兜里，
+    // 把它们补回快照上，否则每 60 秒数字会往回跳一次。
+    if (snap && pendingAt && snap < pendingAt) {
+      s.today_total = (s.today_total || 0) + pendingTotal
+      s.today_good = (s.today_good || 0) + pendingGood
+      s.today_bad = s.today_total - s.today_good
+      s.good_rate = s.today_total
+        ? Number(((s.today_good / s.today_total) * 100).toFixed(1))
+        : 0
+    } else if (snap >= pendingAt) {
+      // 快照已经包含这些记录了，本地增量可以清空
+      pendingAt = 0
+      pendingTotal = 0
+      pendingGood = 0
+    }
+
+    summary.value = s
+    trend.value = d.trend || trend.value
+    byType.value = d.by_type || []
+    await nextTick()
+    renderChart()
+  } finally {
+    statsInit.value = false
+  }
 }
 
 async function loadRecent() {
@@ -592,6 +630,11 @@ function bumpSummary(row) {
   if (row.result === 'good') s.today_good += 1
   else s.today_bad += 1
   s.good_rate = s.today_total ? Number(((s.today_good / s.today_total) * 100).toFixed(1)) : 0
+
+  // 同步记到「未计入服务端快照」的增量里，供 loadStats 合并
+  if (!pendingAt) pendingAt = Date.now() / 1000
+  pendingTotal += 1
+  if (row.result === 'good') pendingGood += 1
 }
 
 function scheduleStatsRefresh() {
@@ -747,6 +790,15 @@ onBeforeUnmount(() => {
 .panel-title {
   font-weight: 600;
   font-size: 15px;
+}
+
+/* 「准实时」提示：靠右贴着今日/近 7 天切换 */
+.stat-hint-wrap {
+  margin-left: auto;
+}
+
+.stat-hint {
+  cursor: default;
 }
 
 .panel-head-right {
