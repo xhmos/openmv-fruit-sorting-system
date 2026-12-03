@@ -19,8 +19,16 @@
 
         <div class="toolbar-right">
           <el-tag v-if="store.isGroupAdmin" type="info" effect="light" class="count-tag">
-            二级账号 {{ rows.length }} / {{ maxOperators }}
+            二级账号 {{ quota.used }} / {{ quota.limit || '不限' }}
           </el-tag>
+          <el-button
+            v-if="store.isGroupAdmin"
+            link
+            type="primary"
+            @click="openQuota"
+          >
+            调整上限
+          </el-button>
           <el-button type="primary" @click="openCreate">
             <el-icon class="btn-icon"><Plus /></el-icon>
             {{ store.isSuperAdmin ? '新增用户' : '新增二级操作员' }}
@@ -157,8 +165,9 @@ import { useUserStore } from '../store/user'
 const store = useUserStore()
 const myId = computed(() => store.userInfo?.id)
 
-// 每个数据流最多 4 个二级操作员（与后端 MAX_OPERATORS_PER_STREAM 保持一致）
-const maxOperators = 4
+// 本流操作员配额：由后端 /api/user/quota 提供，不再写死数字。
+// used 是真实已建账号数，limit 为本流上限（0 表示不限，但受全局上限约束）。
+const quota = reactive({ used: 0, limit: 0, global_limit: 0 })
 
 const rows = ref([])
 const total = ref(0)
@@ -392,9 +401,48 @@ async function removeRow(row) {
   }
 }
 
+async function loadQuota() {
+  // 二级操作员没有管理权限，但仍能看到本流用量（只读展示）
+  try {
+    const res = await userApi.quota()
+    const data = res.data || {}
+    quota.used = data.used ?? 0
+    quota.limit = data.limit ?? 0
+    quota.global_limit = data.global_limit ?? 0
+  } catch (e) {
+    // 接口失败时保持默认 0，不阻塞页面
+  }
+}
+
+async function openQuota() {
+  const ceiling = quota.global_limit
+  try {
+    const { value } = await ElMessageBox.prompt(
+      `当前已用 ${quota.used} 个，系统上限 ${ceiling || '不限'} 个；填 0 表示本流不限`,
+      '调整本流操作员上限',
+      {
+        inputValue: String(quota.limit),
+        inputPattern: /^(0|[1-9][0-9]{0,2})$/,
+        inputErrorMessage: '请输入 0~999 的整数',
+        confirmButtonText: '保存',
+        cancelButtonText: '取消',
+      }
+    )
+    const res = await userApi.setQuota(Number(value))
+    quota.used = res.data?.used ?? quota.used
+    quota.limit = res.data?.limit ?? quota.limit
+    ElMessage.success(res.msg || '已保存')
+    // 上限变化后列表页的用量统计也要跟着刷新
+    load()
+  } catch (e) {
+    // 取消或接口报错：拦截器已提示，这里不重复弹
+  }
+}
+
 onMounted(() => {
   load()
   loadStreams()
+  loadQuota()
 })
 </script>
 

@@ -126,3 +126,9 @@ class Config:
     # 允许通过注册接口创建的数据流（一级管理员）总数上限，不含系统默认流；
     # 达到上限后新注册被拒绝，防止被刷出大量账号 / 数据流把数据库撑爆；0 表示不限制
     MAX_REGISTER_STREAMS = int(os.getenv("MAX_REGISTER_STREAMS", "20"))
+
+    # ---------- 每流二级操作员上限 ----------
+    # 这里是全局默认值：总管理员可在安全中心改 system_config 里的同名键，
+    # 一级管理员可在本流范围内部把本流上限调低（但不得超过这里的全局值）。
+    # 优先级：流内配置 > 全局配置 > 本默认值。0 表示不限制。
+    MAX_OPERATORS_PER_STREAM = int(os.getenv("MAX_OPERATORS_PER_STREAM", "4"))

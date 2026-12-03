@@ -25,7 +25,13 @@ from utils.security import (
     write_operation_log,
 )
 from utils.security_guard import EVENT_META, event_label, event_severity
-from utils.system_config import KEY_EVENT_LIMIT, KEY_REGISTER_LIMIT, get_int, set_int
+from utils.system_config import (
+    KEY_EVENT_LIMIT,
+    KEY_OPERATORS_LIMIT,
+    KEY_REGISTER_LIMIT,
+    get_int,
+    set_int,
+)
 
 security_bp = Blueprint("security", __name__)
 
@@ -419,6 +425,8 @@ def purge_events():
 # 取值范围：0 表示不限制；其余为正整数
 REGISTER_LIMIT_RANGE = (0, 1000)
 EVENT_LIMIT_RANGE = (0, 100000)
+# 每流二级操作员上限：单流最多 100 个，再多就该拆流了
+OPERATORS_LIMIT_RANGE = (0, 100)
 
 
 def _parse_limit(raw, lo, hi, label):
@@ -435,16 +443,18 @@ def _parse_limit(raw, lo, hi, label):
 @security_bp.get("/limits")
 @super_admin_required
 def get_limits():
-    """读取整站容量上限：开放注册名额、安全事件条数上限。仅总管理员可见。"""
+    """读取整站容量上限：注册名额、安全事件条数、每流操作员数。仅总管理员可见。"""
     return jsonify(
         code=0,
         msg="ok",
         data={
             "max_register_streams": get_int(KEY_REGISTER_LIMIT),
             "security_event_max_rows": get_int(KEY_EVENT_LIMIT),
+            "max_operators_per_stream": get_int(KEY_OPERATORS_LIMIT),
             "defaults": {
                 "max_register_streams": Config.MAX_REGISTER_STREAMS,
                 "security_event_max_rows": Config.SECURITY_EVENT_MAX_ROWS,
+                "max_operators_per_stream": Config.MAX_OPERATORS_PER_STREAM,
             },
         },
     )
@@ -473,6 +483,16 @@ def update_limits():
             return jsonify(code=400, msg=err), 400
         updates[KEY_EVENT_LIMIT] = value
 
+    if "max_operators_per_stream" in payload:
+        value, err = _parse_limit(
+            payload["max_operators_per_stream"],
+            *OPERATORS_LIMIT_RANGE,
+            "每流操作员上限",
+        )
+        if err:
+            return jsonify(code=400, msg=err), 400
+        updates[KEY_OPERATORS_LIMIT] = value
+
     if not updates:
         return jsonify(code=400, msg="没有可更新的上限项"), 400
 
@@ -492,6 +512,7 @@ def update_limits():
         data={
             "max_register_streams": get_int(KEY_REGISTER_LIMIT),
             "security_event_max_rows": get_int(KEY_EVENT_LIMIT),
+            "max_operators_per_stream": get_int(KEY_OPERATORS_LIMIT),
         },
     )
 

@@ -166,6 +166,18 @@
             默认 {{ limits.defaults.security_event_max_rows }}；超出后自动淘汰最旧记录
           </div>
         </div>
+        <div class="limit-item">
+          <div class="limit-label">每流二级操作员上限</div>
+          <el-input-number
+            v-model="limits.max_operators_per_stream"
+            :min="0"
+            :max="100"
+            size="small"
+          />
+          <div class="limit-hint">
+            默认 {{ limits.defaults.max_operators_per_stream }}；一级管理员只能在本流内调低，不能超过这个值
+          </div>
+        </div>
         <div class="limit-actions">
           <el-button size="small" type="primary" :loading="savingLimits" @click="saveLimits">
             保存上限
@@ -290,7 +302,12 @@ const checklist = reactive({ items: [], failed: 0, unknown: 0 })
 const limits = reactive({
   max_register_streams: 0,
   security_event_max_rows: 0,
-  defaults: { max_register_streams: 0, security_event_max_rows: 0 },
+  max_operators_per_stream: 0,
+  defaults: {
+    max_register_streams: 0,
+    security_event_max_rows: 0,
+    max_operators_per_stream: 0,
+  },
 })
 const savingLimits = ref(false)
 
@@ -385,6 +402,7 @@ async function loadLimits() {
     const data = res.data || {}
     limits.max_register_streams = data.max_register_streams ?? 0
     limits.security_event_max_rows = data.security_event_max_rows ?? 0
+    limits.max_operators_per_stream = data.max_operators_per_stream ?? 0
     limits.defaults = data.defaults || limits.defaults
   } catch (e) {
     // 拦截器已提示
@@ -397,6 +415,7 @@ async function saveLimits() {
     const res = await securityApi.updateLimits({
       max_register_streams: Number(limits.max_register_streams) || 0,
       security_event_max_rows: Number(limits.security_event_max_rows) || 0,
+      max_operators_per_stream: Number(limits.max_operators_per_stream) || 0,
     })
     ElMessage.success(res.msg || '上限已保存')
     await loadLimits()

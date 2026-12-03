@@ -11,6 +11,7 @@
 
 from datetime import datetime
 
+from config import Config
 from extensions import bcrypt, db
 
 # ---------------------------------------------------------------- 角色常量
@@ -21,8 +22,9 @@ OPERATOR = "operator"          # 二级操作员
 # 旧角色到新角色的迁移映射：线上老库里的 admin 升级为总管理员
 LEGACY_ROLE_MAP = {"admin": SUPER_ADMIN, "operator": OPERATOR}
 
-# 每个数据流最多可创建的二级操作员数量
-MAX_OPERATORS_PER_STREAM = 4
+# 每个数据流最多可创建的二级操作员数量（全局默认值）
+# 实际校验走 utils/quota：流内配置 > 全局配置 > 这个默认值，均可在后台调整
+MAX_OPERATORS_PER_STREAM = Config.MAX_OPERATORS_PER_STREAM
 
 
 class Stream(db.Model):

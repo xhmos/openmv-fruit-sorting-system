@@ -18,7 +18,7 @@ from utils.security import (
     write_operation_log,
 )
 from utils.security_guard import record_event
-from utils.system_config import KEY_REGISTER_LIMIT, get_int
+from utils.quota import check_can_create_stream
 
 auth_bp = Blueprint("auth", __name__)
 
@@ -90,16 +90,11 @@ def register():
     if db.session.query(Stream).filter_by(name=stream_name).first():
         return jsonify(code=409, msg="该数据流名称已存在"), 409
 
-    # 注册总量封顶：统计「已绑定一级管理员」的数据流数量（系统默认流 owner_id 为空，不计入名额）。
-    # 达到上限后拒绝新注册，防止被刷出大量账号 / 数据流把数据库撑爆；0 表示不限制。
-    # 上限值由总管理员在安全中心配置，未配置时回退 Config 默认值。
-    max_streams = get_int(KEY_REGISTER_LIMIT)
-    if max_streams > 0:
-        owned_count = (
-            db.session.query(Stream).filter(Stream.owner_id.isnot(None)).count()
-        )
-        if owned_count >= max_streams:
-            return jsonify(code=403, msg="系统注册名额已满，请联系管理员开通"), 403
+    # 注册总量封顶：名额上限由总管理员在安全中心配置（system_config），
+    # 未配置时回退 Config 默认值；超限返回 409，文案里带当前值和上限。
+    quota_error = check_can_create_stream()
+    if quota_error:
+        return jsonify(code=409, msg=quota_error), 409
 
     # 同一事务里建数据流 + 一级管理员，避免出现「有流无人」或「有人无流」的中间态
     stream = Stream(name=stream_name, note="注册创建", is_active=True)

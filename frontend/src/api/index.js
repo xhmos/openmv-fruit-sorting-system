@@ -60,6 +60,9 @@ export const settingApi = {
 export const userApi = {
   list: (params) => request.get('/api/user/list', { params }),
   create: (data) => request.post('/api/user/create', data),
+  // 配额：总管理员返回全局默认，一级管理员返回本流已用/上限并可修改
+  quota: () => request.get('/api/user/quota'),
+  setQuota: (maxOperators) => request.put('/api/user/quota', { max_operators: maxOperators }),
   setStatus: (id, isActive) => request.put(`/api/user/${id}/status`, { is_active: isActive }),
   resetPassword: (id, password) => request.put(`/api/user/${id}/password`, { password }),
   setRole: (id, role) => request.put(`/api/user/${id}/role`, { role }),

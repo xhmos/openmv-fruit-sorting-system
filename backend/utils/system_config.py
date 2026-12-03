@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 # 配置键常量，避免各处拼写不一致
 KEY_REGISTER_LIMIT = "max_register_streams"        # 开放注册数据流名额上限
 KEY_EVENT_LIMIT = "security_event_max_rows"       # 安全事件表条数硬上限
+KEY_OPERATORS_LIMIT = "max_operators_per_stream"  # 每流二级操作员上限（全局默认）
 
 # 内存缓存：key -> int 值
 _cache = {}
@@ -30,6 +31,8 @@ def _default(key):
         return Config.MAX_REGISTER_STREAMS
     if key == KEY_EVENT_LIMIT:
         return Config.SECURITY_EVENT_MAX_ROWS
+    if key == KEY_OPERATORS_LIMIT:
+        return Config.MAX_OPERATORS_PER_STREAM
     return 0
 
 
