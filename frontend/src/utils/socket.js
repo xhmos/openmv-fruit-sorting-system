@@ -50,10 +50,17 @@ export function getSocket() {
   const token = localStorage.getItem('token') || ''
 
   socket = io(SOCKET_URL, {
-    // 先 polling 建连、再自动升级到 websocket：
-    // 直接优先 websocket 时，若握手被拒，engineio 的 WSGI 驱动会抛 ConnectionError 打 500，
-    // 走 polling 则拒绝发生在 HTTP 层，服务端日志干净。
-    transports: ['polling', 'websocket'],
+    // 直接走 websocket（12-03 线上核对后改的，原因见下）：
+    //   后端是 4 个 gunicorn worker，Engine.IO 的 sid 只存在于建连的那个 worker 内存里，
+    //   而 polling 是一个 HTTP 长轮询序列，第二个请求很容易被内核 accept 到另一个 worker，
+    //   实测 6 次握手有 4 次回 "Invalid session" —— 用户看到的就是一直"重连中"。
+    //   websocket 是一条 TCP 长连接，落在哪个 worker 就一直在哪，不会再漂移。
+    // tryAllTransports 保留退路：只有在 websocket 完全连不上（比如只放行 HTTP 的代理）时，
+    // 才回退到 polling，至少不会整个实时推送都不可用。
+    // 早期注释里担心的「websocket 握手被拒会打 500 日志」已经不成立：
+    // 鉴权拒绝现在在 connect 处理器里返回 False，客户端收到的是 44 拒绝帧。
+    transports: ['websocket', 'polling'],
+    tryAllTransports: true,
     auth: { token },
     reconnection: true,
     reconnectionDelay: 3000,
