@@ -19,8 +19,9 @@
                 <el-radio-button value="camera">摄像头直连</el-radio-button>
                 <el-radio-button value="device">设备上报</el-radio-button>
               </el-radio-group>
-              <el-tag :type="socketOnline ? 'success' : 'info'" size="small" effect="dark">
-                {{ socketOnline ? '实时推送已连接' : '推送未连接' }}
+              <!-- 推送灯：三态。"已连接"之外的两种都要让人一眼看出数据可能不是新的 -->
+              <el-tag :type="socketTagType" size="small" effect="dark" :title="socketHint">
+                {{ socketText }}
               </el-tag>
               <!-- 板子还活着吗：超过 120 秒没收到任何上报就标红，避免"人在别处，屏上还在跑" -->
               <el-tag
@@ -278,7 +279,7 @@ echarts.use([
   CanvasRenderer,
 ])
 import { recordApi, deviceApi } from '../api'
-import { getSocket, closeSocket } from '../utils/socket'
+import { getSocket, closeSocket, SOCKET_STATUS, getSocketStatus, onSocketStatus } from '../utils/socket'
 import { useUserStore } from '../store/user'
 import { API_BASE } from '../config'
 
@@ -313,7 +314,11 @@ let pendingGood = 0
 const recent = ref([])
 const latest = ref(null)
 const lastFrameAt = ref(null)
-const socketOnline = ref(false)
+// 推送连接三态：已连接 / 重连中 / 已断开（M8）
+const socketStatus = ref(getSocketStatus())
+let socketUnsub = null
+let socketOffTimer = null
+let socketHadOffline = false
 const streamUrl = ref('')
 const imageError = ref(false)
 
@@ -658,20 +663,61 @@ function matchesCurrentStream(payload) {
   return !payload?.stream_id || payload.stream_id === expected
 }
 
+const socketTagType = computed(() => {
+  if (socketStatus.value === SOCKET_STATUS.ONLINE) return 'success'
+  if (socketStatus.value === SOCKET_STATUS.RECONNECTING) return 'warning'
+  return 'info'
+})
+
+const socketText = computed(() => {
+  if (socketStatus.value === SOCKET_STATUS.ONLINE) return '实时推送已连接'
+  if (socketStatus.value === SOCKET_STATUS.RECONNECTING) return '推送断开，重连中…'
+  return '推送未连接'
+})
+
+const socketHint = computed(() =>
+  socketStatus.value === SOCKET_STATUS.ONLINE
+    ? '新记录会实时出现在本页'
+    : '此时页面上的数字可能不是最新的，先确认设备与网络是否正常'
+)
+
+/**
+ * 掉线先不弹窗：网络抖一下通常 3 秒内自己就连回来了，弹了反而吓人。
+ * 超过 5 秒还断着才提醒一次，恢复时再补一句"已恢复"。
+ */
+function handleSocketStatus(detail) {
+  const next = detail.status
+  socketStatus.value = next
+
+  if (next === SOCKET_STATUS.ONLINE) {
+    if (socketOffTimer) {
+      clearTimeout(socketOffTimer)
+      socketOffTimer = null
+    }
+    if (socketHadOffline) ElMessage.success('实时推送已恢复')
+    socketHadOffline = false
+    return
+  }
+
+  socketHadOffline = true
+  if (socketOffTimer) return
+  socketOffTimer = setTimeout(() => {
+    socketOffTimer = null
+    if (socketStatus.value === SOCKET_STATUS.ONLINE) return
+    if (socketStatus.value === SOCKET_STATUS.OFFLINE) {
+      ElMessage.error('实时推送已断开，请检查网络或重新登录')
+    } else {
+      ElMessage.warning('实时推送断开，正在自动重连…')
+    }
+  }, 5000)
+}
+
 function bindSocket() {
   const socket = getSocket()
+  socketStatus.value = getSocketStatus()
 
-  socket.on('connect', () => {
-    socketOnline.value = true
-  })
-
-  socket.on('disconnect', () => {
-    socketOnline.value = false
-  })
-
-  socket.on('connect_error', () => {
-    socketOnline.value = false
-  })
+  // 连接状态统一由 utils/socket.js 广播，这里只负责"变字 + 提醒"
+  socketUnsub = onSocketStatus(handleSocketStatus)
 
   // 新分拣记录：直接插到列表头部并本地累加，再延时向服务端校正一次
   socket.on('new_record', (payload) => {
@@ -747,6 +793,14 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.removeEventListener('app:stream-changed', onStreamChanged)
+  if (socketUnsub) {
+    socketUnsub()
+    socketUnsub = null
+  }
+  if (socketOffTimer) {
+    clearTimeout(socketOffTimer)
+    socketOffTimer = null
+  }
   if (deviceTimer) {
     clearInterval(deviceTimer)
     deviceTimer = null

@@ -16,10 +16,12 @@ export const authApi = {
 
 // 数据流（租户）
 export const streamApi = {
-  // 总管理员：列出全部数据流及一级管理员、二级数量
+  // 总管理员：列出数据流及一级管理员、二级数量
   // skipStreamScope：这个接口本身就是给“选流”用的，不能被当前选择过滤，
   // 否则选中的流被停用后连列表都拉不出来
-  list: () => request.get('/api/stream/list', { skipStreamScope: true }),
+  // params 支持 keyword / limit / active_only：流多的时候下拉改远程搜索，
+  // 不传 limit 后端默认只给 50 条（M8）
+  list: (params = {}) => request.get('/api/stream/list', { params, skipStreamScope: true }),
   // 当前登录用户所属数据流
   current: () => request.get('/api/stream/current'),
 }

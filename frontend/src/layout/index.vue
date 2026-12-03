@@ -88,8 +88,12 @@
             v-model="streamChoice"
             class="stream-select"
             size="small"
+            filterable
+            remote
+            reserve-keyword
+            :remote-method="searchStreams"
             :loading="streamLoading"
-            placeholder="选择要接入的数据流"
+            placeholder="选择要接入的数据流（可搜索）"
             @change="onStreamChange"
           >
             <el-option :value="0" label="全部数据流（只看汇总）" />
@@ -98,6 +102,13 @@
               :key="s.id"
               :value="s.id"
               :label="s.name"
+            />
+            <!-- 说不清有多少条时不假装是全部：给一行提示，让用户知道要搜 -->
+            <el-option
+              v-if="streamHasMore"
+              :value="STREAM_MORE"
+              :label="`还有 ${streamTotal - streams.length} 条，请输入关键字搜索`"
+              disabled
             />
           </el-select>
           <el-tag
@@ -173,25 +184,75 @@ const store = useUserStore()
 
 // ---------- 总管理员：当前接入的数据流 ----------
 // 0 是“全部”，因为 el-select 里 null 不好当选项值
+const STREAM_PAGE = 50 // 一屏下拉给 50 条足够挑，多了反而卡
+const STREAM_MORE = -1 // 占位项：只用来显示“还有更多”，点了没反应
+
 const streams = ref([])
 const streamLoading = ref(false)
 const streamChoice = ref(store.activeStreamId || 0)
+const streamHasMore = ref(false)
+const streamTotal = ref(0)
+let streamSearchTimer = null
 
-async function loadStreams() {
-  if (!store.isSuperAdmin) return
+/**
+ * 当前选中的流可能不在这 50 条里（比如它排在很后面），
+ * 不塞进来的话下拉框会显示成空白，用户以为自己没选。
+ */
+function pinActiveStream(list) {
+  const id = store.activeStreamId
+  if (!id || list.some((s) => s.id === id)) return list
+  return [{ id, name: store.activeStreamName || `流 #${id}`, is_active: true }, ...list]
+}
+
+async function fetchStreams(keyword = '') {
+  if (!store.isSuperAdmin) return []
   streamLoading.value = true
   try {
-    const res = await streamApi.list()
-    streams.value = (res.data?.items || []).filter((s) => s.is_active)
-    // 本地记住的流如果已经被删 / 停用，直接退回总览，不让界面停在一个不存在的流上
-    if (store.activeStreamId && !streams.value.some((s) => s.id === store.activeStreamId)) {
-      applyStream(null, '')
-    }
+    const res = await streamApi.list({ keyword, limit: STREAM_PAGE, active_only: 1 })
+    const data = res.data || {}
+    streams.value = pinActiveStream((data.items || []).filter((s) => s.is_active))
+    streamTotal.value = data.total || 0
+    streamHasMore.value = !!data.has_more
+    return streams.value
   } catch (e) {
-    // 拉不到列表就保持当前选择，别把已经能用的页面打断
+    // 拉不到就保持当前列表，别把已经能用的页面打断
+    return streams.value
   } finally {
     streamLoading.value = false
   }
+}
+
+// 输入框每敲一个字都会调一次，300ms 防抖，免得把后端打满
+function searchStreams(keyword) {
+  clearTimeout(streamSearchTimer)
+  streamSearchTimer = setTimeout(() => fetchStreams((keyword || '').trim()), 300)
+}
+
+/**
+ * 本地记住的流要单独确认一次状态：
+ * 下拉只拉前 50 条，看不到它，但“被删了/被停用了”必须自动退回总览，
+ * 否则整个页面会一直对着一条不存在的流发请求。
+ */
+async function verifyActiveStream() {
+  if (!store.isSuperAdmin || !store.activeStreamId) return
+  try {
+    const res = await streamApi.list({ keyword: String(store.activeStreamId), limit: 5 })
+    const found = (res.data?.items || []).find((s) => s.id === store.activeStreamId)
+    if (!found || !found.is_active) {
+      applyStream(null, '')
+    } else if (found.name && found.name !== store.activeStreamName) {
+      store.setActiveStream(found.id, found.name)
+      streamChoice.value = found.id
+    }
+  } catch (e) {
+    // 网络问题不处理，等拦截器兜底
+  }
+}
+
+async function loadStreams() {
+  if (!store.isSuperAdmin) return
+  await fetchStreams('')
+  await verifyActiveStream()
 }
 
 function applyStream(id, name) {

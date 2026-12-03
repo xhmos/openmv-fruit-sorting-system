@@ -112,12 +112,27 @@
           <el-input v-model="createForm.username" placeholder="3~20 位字母、数字或下划线" />
         </el-form-item>
         <el-form-item v-if="store.isSuperAdmin" label="数据流" prop="stream_id">
-          <el-select v-model="createForm.stream_id" style="width: 100%" placeholder="选择归属数据流">
+          <el-select
+            v-model="createForm.stream_id"
+            style="width: 100%"
+            placeholder="选择归属数据流（可搜索）"
+            filterable
+            remote
+            reserve-keyword
+            :remote-method="searchStreams"
+            :loading="streamLoading"
+          >
             <el-option
               v-for="s in streams"
               :key="s.id"
               :label="s.name"
               :value="s.id"
+            />
+            <el-option
+              v-if="streamHasMore"
+              :value="-1"
+              :label="`还有 ${streamTotal - streams.length} 条，请输入关键字搜索`"
+              disabled
             />
           </el-select>
         </el-form-item>
@@ -176,6 +191,10 @@ const pageSize = ref(10)
 const keyword = ref('')
 const loading = ref(false)
 const streams = ref([])
+const streamLoading = ref(false)
+const streamTotal = ref(0)
+const streamHasMore = ref(false)
+let streamSearchTimer = null
 
 const createVisible = ref(false)
 const creating = ref(false)
@@ -241,15 +260,29 @@ async function load() {
   }
 }
 
-async function loadStreams() {
+async function loadStreams(text = '') {
   // 仅总管理员需要数据流下拉
   if (!store.isSuperAdmin) return
+  streamLoading.value = true
   try {
-    const res = await streamApi.list()
-    streams.value = res.data.items || []
+    // 默认只取前 50 条：一万条流全塞进下拉框，光渲染就卡住了（M8）
+    const res = await streamApi.list({ keyword: text, limit: 50, active_only: 1 })
+    const data = res.data || {}
+    streams.value = data.items || []
+    streamTotal.value = data.total || 0
+    streamHasMore.value = !!data.has_more
   } catch (e) {
     streams.value = []
+    streamHasMore.value = false
+  } finally {
+    streamLoading.value = false
   }
+}
+
+// 输入防抖：每敲一个字都请求会把后端打满
+function searchStreams(keyword) {
+  clearTimeout(streamSearchTimer)
+  streamSearchTimer = setTimeout(() => loadStreams((keyword || '').trim()), 300)
 }
 
 function search() {
