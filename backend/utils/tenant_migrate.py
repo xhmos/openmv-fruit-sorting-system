@@ -153,6 +153,44 @@ def _rebuild_unique_indexes(engine):
             )
 
 
+def _ensure_record_schema(engine):
+    """
+    分拣记录表补「设备序号列 + 复合索引」（M4/M5）。
+
+    db.create_all 只会给新建的空表带上索引，已有的表必须在这里补。
+    MySQL 8 的 CREATE INDEX 默认走 online DDL（INPLACE / LOCK=NONE），加索引期间不锁表。
+    """
+    if "sort_record" not in inspect(engine).get_table_names():
+        return
+
+    if "device_seq" not in _columns(engine, "sort_record"):
+        try:
+            db.session.execute(text("ALTER TABLE sort_record ADD COLUMN device_seq BIGINT NULL"))
+            logger.info("迁移：已为 sort_record 补充 device_seq 列")
+        except Exception as exc:  # 并发启动时另一个 worker 已经加过
+            logger.info("迁移：device_seq 列已存在或已被其它进程添加（%s）", str(exc)[:60])
+
+    if engine.dialect.name != "mysql":
+        return
+
+    indexes = _index_names(engine, "sort_record")
+    wanted = {
+        "idx_stream_time": "CREATE INDEX idx_stream_time ON sort_record (stream_id, create_time)",
+        "idx_time_result": "CREATE INDEX idx_time_result ON sort_record (create_time, result)",
+        "uq_record_stream_seq": (
+            "CREATE UNIQUE INDEX uq_record_stream_seq ON sort_record (stream_id, device_seq)"
+        ),
+    }
+    for name, sql in wanted.items():
+        if name in indexes:
+            continue
+        try:
+            db.session.execute(text(sql))
+            logger.info("迁移：已建立索引 %s", name)
+        except Exception as exc:
+            logger.info("迁移：索引 %s 已存在或已被其它进程建立（%s）", name, str(exc)[:60])
+
+
 def _seed_device_token(default_stream_id):
     """
     把存量全局设备令牌绑定到默认数据流。
@@ -180,10 +218,8 @@ def _seed_device_token(default_stream_id):
         existing.stream_id = default_stream_id
 
 
-def run_tenant_migration():
-    """在 Flask 应用上下文内调用：补列 -> 建默认流 -> 回填 -> 调索引。"""
-    engine = db.engine
-
+def _do_migration(engine):
+    """真正的迁移步骤；调用方负责先拿到迁移锁。"""
     for table in _TABLES_NEED_STREAM:
         _add_stream_column(engine, table)
         _add_stream_index(engine, table)
@@ -192,7 +228,33 @@ def run_tenant_migration():
     _migrate_role_and_owner(default_stream_id)
     _backfill_business_tables(default_stream_id)
     _rebuild_unique_indexes(engine)
+    _ensure_record_schema(engine)
     _seed_device_token(default_stream_id)
 
     db.session.commit()
     logger.info("多数据流结构迁移完成，默认数据流 id=%s", default_stream_id)
+
+
+def run_tenant_migration():
+    """
+    在 Flask 应用上下文内调用：补列 -> 建默认流 -> 回填 -> 调索引。
+
+    多 worker 同时启动时，所有进程会同时跑这套 DDL。不加锁的话，
+    两个进程一起 ALTER 同一张表，必然有一个报 "duplicate column" 退出。
+    这里用 MySQL 的命名锁串行化：拿到锁的做迁移，没拿到的直接跳过（结构最终一致）。
+    """
+    engine = db.engine
+
+    if engine.dialect.name != "mysql":
+        _do_migration(engine)
+        return
+
+    got = db.session.execute(text("SELECT GET_LOCK('openmv_migrate', 60)")).scalar()
+    if not got:
+        logger.warning("迁移锁被其它进程占用，本次跳过结构迁移")
+        return
+    try:
+        _do_migration(engine)
+    finally:
+        db.session.execute(text("SELECT RELEASE_LOCK('openmv_migrate')"))
+        db.session.commit()

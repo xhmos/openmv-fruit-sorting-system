@@ -3,12 +3,14 @@
 
 import os
 import time
+from datetime import datetime
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
 from config import Config
 from extensions import db, socketio
 from models import SavedDevice, SortRecord, SUPER_ADMIN, User
+from services import write_buffer
 from services.camera_service import (
     _trigger_arm,
     claim_stream_lock,
@@ -87,6 +89,18 @@ def _media_stream_id(raw_stream_id):
     return sid, None
 
 
+def _record_exists(stream_id, device_seq):
+    """
+    同一设备序号是否已经入过库。
+
+    要同时查「库里」和「还没落库的缓冲区」——批量写之后，
+    记录从上报到入库中间有最多 200ms 的空档，只查库会把重试当成新记录。
+    """
+    if SortRecord.query.filter_by(stream_id=stream_id, device_seq=device_seq).first() is not None:
+        return True
+    return write_buffer.contains_seq(stream_id, device_seq)
+
+
 @device_bp.post("/report")
 @device_required
 def report():
@@ -122,6 +136,22 @@ def report():
     if not stream_id:
         return jsonify(code=401, msg="设备未绑定数据流"), 401
 
+    # 设备侧自增序号（可选）：板端网络超时重发时靠它去重，同一 (流, seq) 只记一条
+    device_seq = None
+    seq_raw = (request.form.get("seq") or "").strip()
+    if seq_raw:
+        try:
+            device_seq = int(seq_raw)
+        except (TypeError, ValueError):
+            return jsonify(code=400, msg="seq 必须是整数"), 400
+        if _record_exists(stream_id, device_seq):
+            # 重复上报直接告诉他成功，既不改数也不再推一条给看板
+            return (
+                jsonify(code=0, msg="该记录已入库（重复上报已忽略）", data={"duplicate": True, "seq": device_seq}),
+                200,
+            )
+
+    # 进批量写队列：不再每条记录一次 commit，由 write_buffer 攒批落库后再推送
     record = SortRecord(
         fruit_type=fruit_type,
         result=result,
@@ -129,20 +159,17 @@ def report():
         area=area,
         img_path=img_path,
         stream_id=stream_id,
+        device_seq=device_seq,
+        # 显式给时间：批量落库前 to_dict 也能返回正常值，且顺序与上报一致
+        create_time=datetime.now(),
     )
-    db.session.add(record)
-    db.session.commit()
+    write_buffer.add(record)
 
     # 记一笔设备心跳：看板靠这个判断板子还在不在（按流记，不串台）
     touch("report", request.remote_addr or "", stream_id)
 
     payload = record.to_dict()
     payload["img_url"] = f"/uploads/{img_path}" if img_path else ""
-
-    # 推给本流房间与总管理员，其他数据流的在线看板收不到这条记录
-    from utils.realtime import broadcast_record
-
-    broadcast_record(payload, record.stream_id)
 
     # 识别结果 -> 选动作组，串口下发给机械臂（模板限定本流；未配串口时为演练模式）
     try:

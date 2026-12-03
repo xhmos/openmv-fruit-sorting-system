@@ -158,6 +158,12 @@ def create_app():
 
     logger.info("应用初始化完成，跨域白名单：%s", ", ".join(app.config["CORS_ORIGINS"]))
 
+    # ---------- 分拣记录批量写（M5） ----------
+    # 只在这里注册应用引用和退出钩子，后台线程等第一条记录进队列时才启动
+    from services import write_buffer
+
+    write_buffer.init_app(app)
+
     # ---------- 启动时的安全巡检提示 ----------
     # 这几项是「示例值 / 短密钥」级别的风险，改了会影响现有设备或登录，
     # 所以不擅自替换，只在日志里显式提醒。

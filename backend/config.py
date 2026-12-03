@@ -136,3 +136,10 @@ class Config:
     # 一级管理员可在本流范围内部把本流上限调低（但不得超过这里的全局值）。
     # 优先级：流内配置 > 全局配置 > 本默认值。0 表示不限制。
     MAX_OPERATORS_PER_STREAM = int(os.getenv("MAX_OPERATORS_PER_STREAM", "4"))
+
+    # ---------- 分拣记录批量写（M5） ----------
+    # 攒够这么多条，或距上次落库超过这么多毫秒，就一次性提交。
+    # 一条一 commit 时，吞吐上限基本被 fsync 卡住；攒批后事务次数降两个数量级。
+    # 回滚方式：WRITE_BATCH_SIZE=1、WRITE_BATCH_MS=0，等价于逐条写。
+    WRITE_BATCH_SIZE = int(os.getenv("WRITE_BATCH_SIZE", "100"))
+    WRITE_BATCH_MS = int(os.getenv("WRITE_BATCH_MS", "200"))

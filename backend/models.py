@@ -116,6 +116,18 @@ class SortRecord(db.Model):
     area = db.Column(db.Integer, nullable=False, default=0)
     img_path = db.Column(db.String(255), nullable=False, default="")
     create_time = db.Column(db.DateTime, default=datetime.now, index=True)
+    # 设备侧自增序号：设备超时重试时靠它做幂等，同一 (流, seq) 只记一条。
+    # 允许为空：老固件不上报 seq，行为不受影响。
+    device_seq = db.Column(db.BigInteger, nullable=True)
+
+    # 列表页是「按流过滤 + 按时间倒序」，单列索引在排序阶段会退化成 filesort。
+    # (stream_id, create_time) 的存储顺序天然含主键 id，正好覆盖
+    # ORDER BY create_time DESC, id DESC 的整条排序链。
+    __table_args__ = (
+        db.Index("idx_stream_time", "stream_id", "create_time"),
+        db.Index("idx_time_result", "create_time", "result"),
+        db.UniqueConstraint("stream_id", "device_seq", name="uq_record_stream_seq"),
+    )
 
     def to_dict(self):
         return {
