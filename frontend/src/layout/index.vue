@@ -45,6 +45,10 @@
           <el-icon><Lock /></el-icon>
           <template #title>安全中心</template>
         </el-menu-item>
+        <el-menu-item v-if="store.isSuperAdmin" index="/metrics">
+          <el-icon><DataLine /></el-icon>
+          <template #title>运行指标</template>
+        </el-menu-item>
         <el-menu-item v-if="store.isAdmin" index="/operations">
           <el-icon><Document /></el-icon>
           <template #title>操作日志</template>
@@ -150,6 +154,7 @@ import {
   Connection,
   Operation,
   Lock,
+  DataLine,
   Document,
   UserFilled,
   User,

@@ -3,8 +3,10 @@
 
 import logging
 import os
+import time
+from uuid import uuid4
 
-from flask import Flask, jsonify, send_from_directory
+from flask import Flask, g, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from config import Config
@@ -87,6 +89,34 @@ def create_app():
     app.register_blueprint(user_bp, url_prefix="/api/user")
     app.register_blueprint(stream_bp, url_prefix="/api/stream")
 
+    # ---------- 请求 id 与耗时统计（M9） ----------
+    # 每个请求打一个 8 位短码，日志里带上它就能把一次请求的所有行串起来；
+    # 响应头也回带，前端/压测脚本可以拿它对着后端日志查问题。
+    from services import metrics
+
+    @app.before_request
+    def _start_request_timer():
+        g.request_id = uuid4().hex[:8]
+        g.request_started = time.perf_counter()
+
+    @app.after_request
+    def _finish_request(resp):
+        request_id = getattr(g, "request_id", "")
+        if request_id:
+            resp.headers["X-Request-Id"] = request_id
+        started = getattr(g, "request_started", None)
+        if started is not None:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            # 只加内存计数，真正的 Redis 汇总在 metrics 内部按 5 秒节流，不拖慢请求
+            metrics.record(resp.status_code, elapsed)
+            # 只有 5xx 才落一行日志：正常请求不打日志，否则一天几十万行、真出问题反而找不到
+            if resp.status_code >= 500:
+                logger.error(
+                    "请求失败 %s %s → %s（%.0f ms）",
+                    request.method, request.path, resp.status_code, elapsed,
+                )
+        return resp
+
     # ---------- 上传图片的访问入口 ----------
     @app.get("/uploads/<path:filename>")
     def uploaded_file(filename):
@@ -106,9 +136,33 @@ def create_app():
     def too_many(_):
         return jsonify(code=429, msg="请求过于频繁，请稍后再试"), 429
 
+    # ---------- 健康检查 ----------
+    # 拆成两个：存活探针只看进程活没活，就绪探针才检查数据库/Redis。
+    # 混在一起的话，数据库抖一下容器就被判死，问题反而更难看清。
     @app.get("/api/health")
     def health():
-        return jsonify(code=0, msg="ok", data={"service": "fruit-sorting-backend"})
+        return jsonify(
+            code=0,
+            msg="ok",
+            data={
+                "service": "fruit-sorting-backend",
+                "uptime_seconds": int(time.time() - metrics.BOOT_TS),
+            },
+        )
+
+    @app.get("/api/health/ready")
+    def health_ready():
+        db_state = metrics.db_check()
+        redis_state = metrics.redis_check()
+        # 数据库是硬依赖（写不进去就是真不可用）；
+        # Redis 配了却连不上也算不就绪——此时各 worker 的在线态会不一致，该报警。
+        ready = bool(db_state.get("ok")) and bool(redis_state.get("ok"))
+        body = {
+            "code": 0 if ready else 503,
+            "msg": "ok" if ready else "依赖不可用",
+            "data": {"db": db_state, "redis": redis_state},
+        }
+        return jsonify(body), (200 if ready else 503)
 
     # ---------- SocketIO 连接鉴权 ----------
     # 之前是裸广播：任何人连上 /socket.io/ 就能收到全量分拣数据。

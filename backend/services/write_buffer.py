@@ -27,6 +27,7 @@ from datetime import datetime
 from config import Config
 from extensions import db
 from models import SortRecord
+from utils import kv
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,10 @@ def init_app(app):
         Config.WRITE_BATCH_SIZE,
         Config.WRITE_BATCH_MS,
     )
+    # 启动即起线程并报一次队列长度：
+    # metrics 要能看到 4 个 worker 各自的积压，不能等第一条记录进来才开始报
+    _ensure_thread()
+    _publish_pending(force=True)
 
 
 def _atexit_flush():
@@ -65,6 +70,65 @@ def pending():
     """队列里还有多少条没落库（给运维和测试看）。"""
     with _lock:
         return len(_queue)
+
+
+_last_publish = 0.0
+
+
+def _publish_pending(force=False):
+    """
+    把本进程的队列长度写进 Redis（key 带 pid，TTL 15 秒）。
+
+    为什么要写 Redis：4 个 worker 各有各的队列，/api/metrics 请求落在哪个 worker
+    就只能看到那一份。每个进程各报一份，汇总相加才是全站积压。
+    没有 Redis 时什么也不做，metrics 那边会退回只报本进程的数字。
+    """
+    global _last_publish
+    client = kv.get_client()
+    if client is None:
+        return
+    now = time.time()
+    if not force and now - _last_publish < 5:
+        return
+    _last_publish = now
+    try:
+        client.set(kv.key("wq", os.getpid()), pending(), ex=15)
+    except Exception as exc:
+        logger.warning("队列长度上报失败：%s", str(exc)[:60])
+
+
+def aggregate_pending():
+    """全站写队列积压：有 Redis 时汇总各进程的上报，没有就只报本进程。"""
+    client = kv.get_client()
+    if client is None:
+        return {"total": pending(), "processes": 1, "source": "memory"}
+
+    total, processes = 0, 0
+    try:
+        for k in client.scan_iter(match=kv.key("wq", "*"), count=100):
+            value = client.get(k)
+            if value is None:
+                continue
+            total += int(float(value))
+            processes += 1
+    except Exception as exc:
+        logger.warning("队列汇总失败：%s", str(exc)[:60])
+        return {"total": pending(), "processes": 1, "source": "memory"}
+
+    if not processes:
+        return {"total": pending(), "processes": 1, "source": "redis"}
+    return {"total": total, "processes": processes, "source": "redis"}
+
+
+def failed_batches():
+    """待重放的失败批次数（一个 jsonl 文件就是一批）。"""
+    path = _failed_dir()
+    if not os.path.isdir(path):
+        return 0
+    try:
+        return sum(1 for name in os.listdir(path) if name.endswith(".jsonl"))
+    except OSError:
+        return 0
 
 
 def contains_seq(stream_id, device_seq):
@@ -114,6 +178,8 @@ def _loop():
         except Exception as exc:
             # 单次失败已经在 flush 内部落盘兜底，这里只防止线程死掉
             logger.error("批量写线程异常：%s", exc)
+        # 每轮顺带报一次队列长度（内部 5 秒节流），给 /api/metrics 汇总用
+        _publish_pending()
 
 
 def flush():

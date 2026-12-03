@@ -93,6 +93,16 @@ def available():
     return get_client() is not None
 
 
+def configured():
+    """
+    是否「配置了」Redis（不是「连得上」）。
+
+    给 /api/health/ready 用：本地开发根本没配 Redis，这时不该判成就绪失败，
+    而线上配了却连不上，才是真的该报警。
+    """
+    return bool(_URL) and _SWITCH
+
+
 def key(*parts):
     """统一前缀，避免和别的系统共用同一个 Redis 库时撞键。"""
     return "openmv:" + ":".join(str(p) for p in parts)

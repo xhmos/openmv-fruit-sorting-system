@@ -93,6 +93,10 @@ export const systemApi = {
   probe: (devType, target) =>
     request.post('/api/system/probe', { dev_type: devType, target }, { timeout: 30000 }),
 
+  // 运行指标（M9，仅总管理员）：QPS、依赖健康、写队列积压、各流在线
+  // 内部要扫 Redis 键、查依赖，比普通接口慢，单独放宽到 20 秒
+  metrics: () => request.get('/api/system/metrics', { timeout: 20000 }),
+
   // 机械臂：先取当前登录用户的权限身份（能否扫描/连接）
   armPermission: () => request.get('/api/system/arm/permission'),
   // 扫描机械臂/控制板串口（只读枚举，不打开串口），force=true 强制重扫

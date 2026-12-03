@@ -164,6 +164,17 @@ def memory_snapshot(stream_id=None):
         return dict(bucket)
 
 
+def known_stream_ids():
+    """
+    进程内记录过状态的流 id 列表。
+
+    只在没有 Redis 时才准（那时状态就在本进程字典里）；
+    /api/metrics 拿它做降级汇总，有 Redis 时走 kv 扫描，不看这里。
+    """
+    with _lock:
+        return list(_streams.keys())
+
+
 def backend_name():
     """当前状态存在哪：redis / memory。给 /api/metrics 之类的可观测接口用。"""
     return "redis" if kv.available() else "memory"

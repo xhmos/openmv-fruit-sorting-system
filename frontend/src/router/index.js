@@ -80,6 +80,13 @@ const routes = [
         meta: { title: '安全中心', super: true },
       },
       {
+        // 运行指标（M9）：运维视角，只对总管理员开放
+        path: 'metrics',
+        name: 'Metrics',
+        component: () => import('../views/Metrics.vue'),
+        meta: { title: '运行指标', super: true },
+      },
+      {
         // 操作日志：总管理员看全部，一级看本流
         path: 'operations',
         name: 'Operations',

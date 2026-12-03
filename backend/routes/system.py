@@ -19,6 +19,7 @@
 
 import ipaddress
 import json
+import os
 import platform
 import re
 import socket
@@ -29,7 +30,7 @@ import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 from extensions import db
 from models import GROUP_ADMIN, SavedDevice, SUPER_ADMIN
@@ -40,6 +41,7 @@ from utils.security import (
     ensure_same_stream,
     login_required,
     sanitize_text,
+    super_admin_required,
     write_operation_log,
 )
 from utils.security_guard import record_event
@@ -636,6 +638,41 @@ def list_arm_ports():
             "扫描只读取设备列表，不打开串口、不发送指令，不会让机械臂动作。",
             "连接、保存设备或下发分拣动作需要管理员权限；操作员只能查看。",
         ],
+    })
+
+
+# ---------- 运行指标（M9，仅总管理员） ----------
+@system_bp.get("/metrics")
+@super_admin_required
+def system_metrics():
+    """
+    运维面板的数据源：请求量、依赖健康、写队列积压、各流在线情况。
+
+    这是"看得见"的那一层，不做自动处置：数字不对时人来看，不自动重启服务。
+    """
+    from services import metrics, write_buffer
+
+    offline_seconds = int(current_app.config.get("DEVICE_OFFLINE_SECONDS", 120))
+
+    return jsonify(code=0, msg="ok", data={
+        "server": {
+            "now": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(metrics.BOOT_TS)),
+            "uptime_seconds": int(time.time() - metrics.BOOT_TS),
+            "pid": os.getpid(),
+            "workers": int(os.getenv("WEB_CONCURRENCY", "1") or 1),
+        },
+        "requests": metrics.request_snapshot(),
+        "db": metrics.db_check(),
+        "redis": metrics.redis_check(),
+        "write": {
+            "pending": write_buffer.aggregate_pending(),
+            "failed_batches": write_buffer.failed_batches(),
+            "batch_size": int(current_app.config.get("WRITE_BATCH_SIZE", 100)),
+            "batch_ms": int(current_app.config.get("WRITE_BATCH_MS", 200)),
+        },
+        "streams": metrics.streams_snapshot(offline_seconds),
+        "device_offline_seconds": offline_seconds,
     })
 
 

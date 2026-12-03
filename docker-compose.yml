@@ -77,7 +77,20 @@ services:
       # 只读挂载前端容器的 Nginx 审计日志，安全中心从这里同步「网关层拦截」
       - ./logs/nginx:/app/logs/nginx
     restart: unless-stopped
-    # 后端端口不对公网直接暴露，由前端 Nginx 反代；如需调试可放开 5000
+    # 就绪健康检查（M9）：数据库或 Redis 不可用时判为 unhealthy，docker ps 里直接能看见。
+    # 用 python 调 urllib 而不是 curl：后端镜像是 python:3.12-slim，没有 curl，少装一个依赖。
+    # 探针打的是 /api/health/ready 而非 /api/health：存活探针永远 200，判不出依赖故障。
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/api/health/ready', timeout=3).getcode() == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # 启动要建表、起 4 个 worker、初始化线程，给 40 秒的宽限，避免部署时误报
+      start_period: 40s
     expose:
       - "5000"
     # 容器日志限制，避免日志无限增长写满系统盘
@@ -102,11 +115,21 @@ services:
       # 网关层审计日志落盘，供后端读取统计（只写 400/444 这类畸形请求，增长很慢）
       - ./logs/nginx:/var/log/nginx/audit
     depends_on:
+      # 改成 service_healthy：等后端真的能服务了再起 Nginx。
+      # 之前是 service_started，Nginx 启动时会把 backend 的容器 IP 解析死，
+      # 后端一重建就 502，只能手工 restart frontend（踩过好几次）。
       backend:
-        condition: service_started
+        condition: service_healthy
       redis:
         condition: service_healthy
     restart: unless-stopped
+    # 前端健康检查（M9）：nginx 镜像自带 busybox wget，能取到首页就算活着
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     logging:
       driver: json-file
       options:
