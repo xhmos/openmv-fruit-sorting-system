@@ -94,6 +94,24 @@ class Device(object):
         except Exception as e:  # 网络不通等
             return 0, str(e)
 
+    def _post_raw(self, path, data):
+        """
+        M7 的帧上传方式：JPEG 字节直接当 body，不再包一层 multipart。
+
+        比 multipart 省一次服务端表单解析；服务端两种都收，老服务端只认 multipart，
+        所以想兼容旧后端时传 --legacy-frame 走上面那条 _post。
+        """
+        req = urllib.request.Request(self.base_url + path, data=data, method="POST")
+        req.add_header("Content-Type", "image/jpeg")
+        req.add_header("X-Device-Token", self.token)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+        except Exception as e:
+            return 0, str(e)
+
     def health(self):
         try:
             with urllib.request.urlopen(self.base_url + "/api/health", timeout=self.timeout) as resp:
@@ -101,8 +119,10 @@ class Device(object):
         except Exception:
             return 0
 
-    def send_frame(self, file_bytes):
-        return self._post("/api/device/frame", {}, file_bytes)
+    def send_frame(self, file_bytes, legacy=False):
+        if legacy:
+            return self._post("/api/device/frame", {}, file_bytes)
+        return self._post_raw("/api/device/frame", file_bytes)
 
     def send_report(self, fruit, result, confidence, area, file_bytes):
         fields = {
@@ -132,6 +152,8 @@ def main():
     parser.add_argument("--interval", type=float, default=1.0)
     parser.add_argument("--report-every", type=int, default=4, dest="report_every")
     parser.add_argument("--reports", type=int, default=0)
+    parser.add_argument("--legacy-frame", action="store_true",
+                        help="帧仍用 multipart 上传（对接旧版后端时用，默认走 M7 的 raw body）")
     args = parser.parse_args()
 
     img_path = find_demo_image(args.img)
@@ -161,7 +183,7 @@ def main():
         for i in range(1, frames + 1):
             # 每次给图片尾部改几个字节，让 MJPEG 流的每帧内容都不同（否则浏览器可能复用缓存）
             payload = raw[:-8] + bytes([random.randint(1, 254) for _ in range(8)]) if len(raw) > 16 else raw
-            code, msg = device.send_frame(payload)
+            code, msg = device.send_frame(payload, legacy=args.legacy_frame)
             if code == 200:
                 frame_ok += 1
             else:

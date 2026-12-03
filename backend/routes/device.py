@@ -4,6 +4,7 @@
 import os
 import time
 from datetime import datetime
+from uuid import uuid4
 
 from flask import Blueprint, Response, current_app, jsonify, request
 
@@ -21,6 +22,7 @@ from services.camera_service import (
     stream_status,
 )
 from services.device_state import build_status, touch
+from utils.idempotency import idempotent
 from utils.security import (
     admin_required,
     current_device_stream_id,
@@ -31,6 +33,7 @@ from utils.security import (
     resolve_stream_id,
     sanitize_text,
     save_upload_image,
+    sniff_image_type,
     write_operation_log,
 )
 
@@ -62,6 +65,25 @@ def _live_file(stream_id):
     if stream_id in (None, "", 0):
         return LIVE_FILE
     return os.path.join(LIVE_DIR, f"stream_{int(stream_id)}", "latest.jpg")
+
+
+# 落盘节流（M7）：内存缓存生效时，磁盘最多每 0.1 秒写一次。
+# 读端优先读内存，磁盘只是 Redis 不可用/过期时的兜底；10fps 的兜底画面够用，
+# 而省下来的磁盘写正好是帧率上不去的那部分。
+_DISK_PERSIST_INTERVAL = float(os.getenv("FRAME_DISK_INTERVAL", "0.1"))
+_last_persist_at = {}
+
+
+def _should_persist(stream_id, cached):
+    """这一帧要不要真的写盘。内存缓存没写成功时一律写盘，不能靠一个不存在的兜底。"""
+    if not cached:
+        return True
+    now = time.time()
+    key = int(stream_id) if stream_id else 0
+    if now - _last_persist_at.get(key, 0.0) >= _DISK_PERSIST_INTERVAL:
+        _last_persist_at[key] = now
+        return True
+    return False
 
 
 def _media_stream_id(raw_stream_id):
@@ -103,6 +125,7 @@ def _record_exists(stream_id, device_seq):
 
 @device_bp.post("/report")
 @device_required
+@idempotent("device-report")
 def report():
     """OpenMV 识别完成后调用：表单字段 + 一张标记图。"""
     fruit_type = sanitize_text(request.form.get("fruit_type"), 30)
@@ -180,24 +203,89 @@ def report():
     return jsonify(code=0, msg="上报成功", data=payload), 201
 
 
+def _save_raw_frame():
+    """
+    读取 raw body 形式的帧（M7 的新上传方式）。
+
+    返回 (data, error)：
+        data 为 None 且 error 为 None —— 这次不是 raw 模式，调用方走老的 multipart；
+        data 为 None 且 error 不为 None —— 是 raw 但内容不合格，直接回错误。
+
+    为什么只认 JPEG：板端 OpenMV 出的就是 JPEG，raw 模式落点固定写 latest.jpg；
+    收一张 PNG 却叫 latest.jpg，读端按 image/jpeg 声明发出去，浏览器能不能解全看运气。
+    """
+    ctype = (request.content_type or "").lower()
+    if not ctype.startswith("image/"):
+        return None, None
+
+    data = request.get_data(cache=False, as_text=False)
+    if not data:
+        return None, (jsonify(code=400, msg="未接收到图片"), 400)
+    if len(data) > Config.MAX_FRAME_BYTES:
+        return None, (jsonify(code=413, msg="单帧超过大小限制"), 413)
+    if sniff_image_type(data[:16]) != "jpg":
+        return None, (jsonify(code=400, msg="raw body 只接受 JPEG，PNG 请继续用表单上传"), 400)
+    return data, None
+
+
 @device_bp.post("/frame")
 @device_required
 def upload_frame():
-    """OpenMV 持续上传当前画面，覆盖成 <流目录>/latest.jpg，供 MJPEG 取流。"""
-    image = request.files.get("image")
-    if image is None or not image.filename:
-        return jsonify(code=400, msg="未接收到图片"), 400
+    """
+    OpenMV 持续上传当前画面，覆盖成 <流目录>/latest.jpg，供 MJPEG 取流。
 
-    ok, path_or_msg = save_upload_image(image, sub_dir="live/_tmp")
-    if not ok:
-        return jsonify(code=400, msg=path_or_msg), 400
+    两种上传方式都收（M7）：
+        raw body（推荐）—— `Content-Type: image/jpeg` 直接塞 JPEG 字节，
+                            服务端不做 base64 / multipart 解析，省 30~40% CPU；
+        表单（兼容）    —— 老固件 multipart 传 image 文件，行为与改造前一致。
+    """
+    raw, raw_error = _save_raw_frame()
+    if raw_error:
+        return raw_error
+
+    if raw is not None:
+        data = raw
+    else:
+        image = request.files.get("image")
+        if image is None or not image.filename:
+            return jsonify(code=400, msg="未接收到图片"), 400
+        ok, path_or_msg = save_upload_image(image, sub_dir="live/_tmp")
+        if not ok:
+            return jsonify(code=400, msg=path_or_msg), 400
+        src = os.path.join(Config.UPLOAD_FOLDER, path_or_msg)
+        try:
+            with open(src, "rb") as f:
+                data = f.read()
+        finally:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
 
     # 帧归属设备令牌绑定的流：每条流各存一份，互不覆盖
     stream_id = current_device_stream_id()
     live_file = _live_file(stream_id)
-    os.makedirs(os.path.dirname(live_file), exist_ok=True)
-    src = os.path.join(Config.UPLOAD_FOLDER, path_or_msg)
-    os.replace(src, live_file)  # 原子替换，读端不会读到半个文件
+
+    # 先进内存缓存（读端优先读它），再决定要不要落盘
+    from services import frame_cache
+
+    cached = frame_cache.put(stream_id, data)
+
+    if _should_persist(stream_id, cached):
+        os.makedirs(os.path.dirname(live_file), exist_ok=True)
+        # 写临时文件再原子替换：读端永远不会读到半个文件。
+        # 临时名带随机串，多块板子 / 多个 worker 同时写同一条流也不会互相踩。
+        tmp = f"{live_file}.{uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, live_file)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     # 帧上传也算心跳：板子只推画面不出结果时，也能看到它在线
     touch("frame", request.remote_addr or "", stream_id)
@@ -220,22 +308,38 @@ def stream():
         return error
     live_file = _live_file(stream_id)
 
+    def _read_frame():
+        """优先取内存里那一帧（M7）；没有就回退读磁盘，画面不会断。"""
+        from services import frame_cache
+
+        data = frame_cache.get(stream_id)
+        if data:
+            return data
+        try:
+            with open(live_file, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
     def gen():
+        last_data = b""
+        last_emit = 0.0
         while True:
-            if os.path.exists(live_file):
-                try:
-                    with open(live_file, "rb") as f:
-                        data = f.read()
-                    yield (
-                        b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n"
-                        b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n"
-                        + data
-                        + b"\r\n"
-                    )
-                except OSError:
-                    pass
-            time.sleep(0.15)  # 约 6~7 fps，够看画面又不烧 CPU
+            data = _read_frame()
+            now = time.time()
+            # 有新帧立刻吐（延迟从 ~150ms 降到 ~50ms）；同一帧最多 0.5 秒重发一次当心跳，
+            # 完全不发的话中间的代理会认为连接空闲把它掐掉
+            if data and (data != last_data or now - last_emit >= 0.5):
+                last_data = data
+                last_emit = now
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n"
+                    + data
+                    + b"\r\n"
+                )
+            time.sleep(0.05)
 
     return Response(
         gen(),
@@ -338,6 +442,7 @@ def camera_status():
 
 @device_bp.post("/camera/start")
 @admin_required
+@idempotent("camera-start")
 def camera_start():
     """启动采集。没指定 source 时自动挑「我的设备」里第一个摄像头。"""
     body = request.get_json(silent=True) or {}
@@ -400,6 +505,7 @@ def camera_start():
 
 @device_bp.post("/camera/stop")
 @admin_required
+@idempotent("camera-stop")
 def camera_stop():
     """停止采集，释放摄像头（只停当前接入流的采集，不影响别的流）。"""
     sid = current_stream_id()

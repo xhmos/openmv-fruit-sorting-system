@@ -192,6 +192,13 @@ def create_app():
             logger.warning("SocketIO 拒绝连接：账号不存在或已被禁用")
             return False
 
+        # 改密 / 停用 / 改角色之后旧令牌作废，已连着的旧连接也不能再靠它重连（M10）
+        from utils.security import token_version_ok
+
+        if not token_version_ok(user, payload):
+            logger.warning("SocketIO 拒绝连接：令牌版本已失效")
+            return False
+
         # 按角色 / 数据流加入对应房间，新记录只推给同流与总管理员
         from flask_socketio import join_room
         from utils.realtime import rooms_for_user

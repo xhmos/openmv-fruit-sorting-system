@@ -11,6 +11,7 @@ from extensions import db, limiter
 from models import GROUP_ADMIN, Stream, User
 from utils.security import (
     generate_token,
+    invalidate_tokens,
     is_valid_username,
     login_required,
     sanitize_text,
@@ -210,6 +211,9 @@ def change_password():
         return jsonify(code=400, msg="原密码不正确"), 400
 
     user.set_password(new_password)
+    # 改密即作废旧令牌（M10）：别的设备上登录着的会话下一次请求就被 401，
+    # 不用等 8 小时自然过期。本机这次请求已经通过鉴权，不受影响。
+    invalidate_tokens(user)
     write_operation_log("修改密码", target=user.username, detail="用户自助修改登录密码")
     db.session.commit()
 

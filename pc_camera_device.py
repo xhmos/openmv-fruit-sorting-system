@@ -114,6 +114,28 @@ def post(server, path, fields, files, device_token, timeout=8):
         return 0, {"msg": str(e)}
 
 
+def post_raw(server, path, data, device_token, timeout=8):
+    """
+    M7 的帧上传：JPEG 字节直接当 body（Content-Type: image/jpeg）。
+
+    比 multipart 少一次表单解析；后端两种都收，接旧版后端时用 --legacy-frame。
+    """
+    req = urllib.request.Request(server.rstrip("/") + path, data=data, method="POST")
+    req.add_header("Content-Type", "image/jpeg")
+    req.add_header("X-Device-Token", device_token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "ignore")
+        try:
+            return e.code, json.loads(body)
+        except Exception:
+            return e.code, {"msg": body[:120]}
+    except Exception as e:
+        return 0, {"msg": str(e)}
+
+
 def detect(frame, min_area):
     """在画面里找色块，返回面积最大的那个（品种 + 面积 + 置信度 + 外框）。"""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -185,6 +207,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="不联网，只本地检测")
     ap.add_argument("--force-fruit", default="", help="检测不到也按该品种上报一次（验证链路用）")
     ap.add_argument("--save-debug", default="", help="把最后一张标注图存到这个路径")
+    ap.add_argument("--legacy-frame", action="store_true",
+                    help="帧仍用 multipart 上传（对接旧版后端时用，默认走 M7 的 raw body）")
     ap.add_argument("--arm-port", default="", help="机械臂/主控串口号（如 COM7）；不填则不驱动机械臂")
     ap.add_argument("--arm-baud", type=int, default=115200, help="机械臂串口波特率，默认 115200")
     args = ap.parse_args()
@@ -253,9 +277,13 @@ def main():
 
             # 1) 推帧给看板（MJPEG 靠这个刷新，不联网就跳过）
             if not args.dry_run:
-                status, body = post(args.server, "/api/device/frame",
-                                    {}, {"image": ("frame.jpg", to_jpeg(annotated), "image/jpeg")},
-                                    args.device_token)
+                jpeg = to_jpeg(annotated)
+                if args.legacy_frame:
+                    status, body = post(args.server, "/api/device/frame",
+                                        {}, {"image": ("frame.jpg", jpeg, "image/jpeg")},
+                                        args.device_token)
+                else:
+                    status, body = post_raw(args.server, "/api/device/frame", jpeg, args.device_token)
                 if status != 200:
                     print("[帧] 推送失败 %s %s" % (status, body.get("msg")))
 

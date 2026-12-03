@@ -99,6 +99,12 @@ class Config:
     MAX_IMAGE_BYTES = 2 * 1024 * 1024
     MAX_CONTENT_LENGTH = 3 * 1024 * 1024
 
+    # ---------- 实时帧（M7） ----------
+    # 帧上传最多留这么多字节，raw body 超过直接 413，连解码都不做
+    MAX_FRAME_BYTES = int(os.getenv("MAX_FRAME_BYTES", str(2 * 1024 * 1024)))
+    # 最新帧在 Redis 里留多少秒：MJPEG 优先读内存，TTL 就是"多久没新帧就回读磁盘"
+    FRAME_TTL_SECONDS = int(os.getenv("FRAME_TTL_SECONDS", "5"))
+
     # ---------- 跨域白名单 ----------
     # .env 里配置的来源 + 本机各网卡地址对应的前端(5173)，仍然不使用 *
     CORS_ORIGINS = _build_cors_origins()

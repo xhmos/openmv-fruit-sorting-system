@@ -4,6 +4,7 @@
 import html
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -49,6 +50,9 @@ def generate_token(user: User) -> str:
         "uid": user.id,
         "username": user.username,
         "role": user.role,
+        # 令牌版本（M10）：改密 / 停用 / 改角色会让库里的值 +1，
+        # 于是所有旧令牌下一次请求就 401，不必等 8 小时自然过期
+        "tv": int(getattr(user, "token_version", 0) or 0),
         "iat": now,
         "exp": now + timedelta(hours=Config.JWT_EXPIRE_HOURS),
     }
@@ -57,6 +61,29 @@ def generate_token(user: User) -> str:
 
 def decode_token(token: str) -> dict:
     return jwt.decode(token, Config.JWT_SECRET, algorithms=["HS256"])
+
+
+def token_version_ok(user, payload) -> bool:
+    """
+    令牌版本是否仍然有效（M10）。
+
+    迁移前签发的令牌没有 tv 字段，按 0 处理——那时库里也都是 0，
+    所以老会话不会因为这次上线被踢；一旦改过密码，库里变成 1，老令牌立刻失效。
+    """
+    try:
+        sent = int(payload.get("tv", 0))
+    except (TypeError, ValueError):
+        sent = -1
+    return sent == int(getattr(user, "token_version", 0) or 0)
+
+
+def invalidate_tokens(user) -> int:
+    """
+    让该用户此前签发的所有令牌失效，返回新的版本号。
+
+    调用方负责 commit（和业务改动在同一个事务里，避免只踢人不改数据）。
+    """
+    return user.bump_token_version()
 
 
 def _authenticate():
@@ -78,6 +105,10 @@ def _authenticate():
     user = db.session.get(User, payload.get("uid"))
     if user is None or not user.is_active:
         return None, (jsonify(code=401, msg="账号不存在或已被禁用"), 401)
+
+    # 改过密码 / 被停用过 / 角色变过之后，旧令牌立刻作废（M10）
+    if not token_version_ok(user, payload):
+        return None, (jsonify(code=401, msg="登录已失效，请重新登录"), 401)
 
     # 总管理员选了某个数据流时，先确认这条流真实存在且未停用。
     # 不在这里拦，后面所有按流过滤的查询都会静默退回“全量”，
@@ -288,6 +319,11 @@ def _sniff_image_type(head: bytes):
     return None
 
 
+def sniff_image_type(head: bytes):
+    """公开版魔数识别，供 raw body 上传（M7）判断真实格式用。"""
+    return _sniff_image_type(head)
+
+
 def save_upload_image(file_storage, sub_dir="records"):
     """
     校验并保存一张图片。
@@ -329,6 +365,31 @@ def save_upload_image(file_storage, sub_dir="records"):
     return True, f"{sub_dir}/{safe_name}"
 
 # ---------------------------------------------------------------- 设备鉴权
+# 设备令牌 -> 绑定流 的短缓存（M7）。
+#
+# 为什么：每帧上传都要验证令牌，30fps × 每帧一条 SQL 就把 MySQL 变成了帧链路的天花板。
+# 缓存 5 秒：令牌被停用后最多 5 秒仍然能上报——对「心跳级」设备完全可以接受，
+# 而它省下的是每秒几十次数据库往返。
+_DEVICE_TOKEN_TTL = float(os.getenv("DEVICE_TOKEN_CACHE_SECONDS", "5"))
+_device_token_cache = {}
+
+
+def _bound_stream_for_token(token):
+    """令牌对应的数据流 id；无效 / 未绑定 / 已停用返回 None。结果缓存 5 秒。"""
+    now = time.time()
+    hit = _device_token_cache.get(token)
+    if hit is not None and now - hit[0] < _DEVICE_TOKEN_TTL:
+        return hit[1]
+
+    from models import DeviceToken
+
+    binding = DeviceToken.query.filter_by(token=token, is_active=True).first()
+    stream_id = binding.stream_id if (binding and binding.stream_id) else None
+    # 无效令牌也缓存：否则一屋子伪造请求每次都能把数据库打穿
+    _device_token_cache[token] = (now, stream_id)
+    return stream_id
+
+
 def current_device_stream_id():
     """设备令牌绑定的数据流 id；非设备接入或未绑定时返回 None。"""
     return getattr(g, "device_stream_id", None)
@@ -343,15 +404,9 @@ def device_required(fn):
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        from models import DeviceToken
-
         token = request.headers.get("X-Device-Token", "")
-        binding = (
-            DeviceToken.query.filter_by(token=token, is_active=True).first()
-            if token
-            else None
-        )
-        if binding is None or not binding.stream_id:
+        stream_id = _bound_stream_for_token(token) if token else None
+        if not stream_id:
             # 令牌不对要么是设备没配好，要么是有人在伪造上报，记下来供安全中心统计
             from utils.security_guard import record_event
 
@@ -362,7 +417,7 @@ def device_required(fn):
             )
             return jsonify(code=401, msg="设备令牌无效或未绑定数据流"), 401
         # 把令牌绑定的数据流挂到本次请求上下文，供上报记录 / 拉参数归属使用
-        g.device_stream_id = binding.stream_id
+        g.device_stream_id = stream_id
         return fn(*args, **kwargs)
 
     return wrapper

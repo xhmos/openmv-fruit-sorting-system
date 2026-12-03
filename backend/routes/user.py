@@ -26,6 +26,7 @@ from utils.quota import (
     set_operators_limit,
 )
 from utils.security import (
+    invalidate_tokens,
     is_valid_username,
     login_required,
     sanitize_text,
@@ -250,7 +251,12 @@ def update_status(user_id):
     if target.role == SUPER_ADMIN:
         return jsonify(code=400, msg="不能禁用总管理员"), 400
 
+    changed = bool(target.is_active) != is_active
     target.is_active = is_active
+    if changed:
+        # 停用 / 启用都作废旧令牌（M10）：停用时让在线的会话立刻掉线，
+        # 启用时也换一版，避免停用期间的旧令牌又被拿回来用。
+        invalidate_tokens(target)
     write_operation_log(
         "启用用户" if is_active else "禁用用户", target.username, f"id={target.id}"
     )
@@ -273,6 +279,8 @@ def reset_password(user_id):
         return jsonify(code=400, msg="密码长度需在 6~64 位之间"), 400
 
     target.set_password(password)
+    # 管理员重置密码同样作废旧令牌（M10）：否则被重置的人手里那台设备还能继续用
+    invalidate_tokens(target)
     write_operation_log("重置密码", target.username, f"id={target.id}")
     db.session.commit()
 
@@ -300,6 +308,9 @@ def update_role(user_id):
 
     old_role = target.role
     target.role = role
+    if old_role != role:
+        # 角色变了，旧令牌里的权限边界也可能对不上，直接换一版让它重登（M10）
+        invalidate_tokens(target)
     if role == GROUP_ADMIN:
         stream = db.session.get(Stream, target.stream_id)
         if stream is not None:

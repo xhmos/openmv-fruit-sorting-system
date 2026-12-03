@@ -50,6 +50,12 @@ _streams = {}
 # 不设更长是为了让长期下线的流自动释放 Redis 内存。
 _TTL = 24 * 3600
 
+# 帧心跳的落盘间隔（秒）。30fps 下每帧都写一次 Redis 是这个接口最大的开销，
+# 而在线判定窗口是 120 秒——1 秒写一次完全够用，晚 1 秒离线也看不出来。
+# 识别结果（report）不节流：频率本来就低，而且它还要累加计数。
+_FRAME_HEARTBEAT_INTERVAL = float(os.getenv("FRAME_HEARTBEAT_INTERVAL", "1.0"))
+_last_frame_touch = {}
+
 
 def _sid(stream_id):
     """统一成整数流 id，空值按 0（全局桶）处理。"""
@@ -103,6 +109,13 @@ def touch(kind="report", ip="", stream_id=None):
     sid = _sid(stream_id)
     now = time.time()
     field = "last_frame_ts" if kind == "frame" else "last_report_ts"
+
+    if kind == "frame":
+        # 帧心跳节流（M7）：一秒一次已经远小于离线判定窗口，省掉每秒几十次 Redis 往返
+        with _lock:
+            if now - _last_frame_touch.get(sid, 0.0) < _FRAME_HEARTBEAT_INTERVAL:
+                return
+            _last_frame_touch[sid] = now
 
     client = kv.get_client()
     if client is not None:

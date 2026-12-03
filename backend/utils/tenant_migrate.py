@@ -191,6 +191,26 @@ def _ensure_record_schema(engine):
             logger.info("迁移：索引 %s 已存在或已被其它进程建立（%s）", name, str(exc)[:60])
 
 
+def _ensure_user_token_version(engine):
+    """
+    user 表补 token_version 列（M10）。
+
+    给存量账号补一个默认 0 的版本号：迁移前签发的令牌里根本没有 tv 字段，
+    校验时按 0 处理，等于「还没改过密码」，不会因为这次上线把所有人踢下线。
+    """
+    if "user" not in inspect(engine).get_table_names():
+        return
+    if "token_version" in _columns(engine, "user"):
+        return
+    try:
+        db.session.execute(
+            text("ALTER TABLE `user` ADD COLUMN token_version INT NOT NULL DEFAULT 0")
+        )
+        logger.info("迁移：已为 user 补充 token_version 列")
+    except Exception as exc:  # 并发启动时另一个 worker 已经加过
+        logger.info("迁移：token_version 列已存在或已被其它进程添加（%s）", str(exc)[:60])
+
+
 def _seed_device_token(default_stream_id):
     """
     把存量全局设备令牌绑定到默认数据流。
@@ -229,6 +249,7 @@ def _do_migration(engine):
     _backfill_business_tables(default_stream_id)
     _rebuild_unique_indexes(engine)
     _ensure_record_schema(engine)
+    _ensure_user_token_version(engine)
     _seed_device_token(default_stream_id)
 
     db.session.commit()

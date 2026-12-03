@@ -14,6 +14,7 @@ from extensions import db
 from models import SortRecord, SUPER_ADMIN
 from services import cache
 from utils.export_excel import build_records_workbook_stream
+from utils.idempotency import idempotent
 from utils.security import (
     admin_required,
     apply_stream_scope,
@@ -245,6 +246,7 @@ def stats():
 
 @record_bp.delete("/<int:record_id>")
 @admin_required
+@idempotent("record-delete")
 def delete_record(record_id):
     record = db.session.get(SortRecord, record_id)
     if record is None:
@@ -264,6 +266,7 @@ def delete_record(record_id):
 
 @record_bp.post("/batch-delete")
 @admin_required
+@idempotent("record-batch-delete")
 def batch_delete():
     ids = (request.get_json(silent=True) or {}).get("ids") or []
     if not isinstance(ids, list) or not ids:

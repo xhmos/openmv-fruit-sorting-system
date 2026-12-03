@@ -70,6 +70,9 @@ class User(db.Model):
     stream_id = db.Column(db.Integer, nullable=True, index=True)
     # 头像：存 uploads 下的相对路径（如 avatars/20261110153000_ab12cd34ef.jpg），空表示没传过
     avatar = db.Column(db.String(200))
+    # 令牌版本号（M10）：改密 / 停用 / 改角色时 +1，JWT 里的 tv 对不上就判旧令牌失效。
+    # 老账号迁移时补列默认 0，已发出的令牌在有效期内继续可用（不做断崖式踢下线）。
+    token_version = db.Column(db.Integer, nullable=False, default=0, server_default="0")
     create_time = db.Column(db.DateTime, default=datetime.now)
 
     # 关联到所属数据流（joined 一次性带出，避免 to_dict 时再查一次库）。
@@ -89,6 +92,17 @@ class User(db.Model):
         if not self.password_hash:
             return False
         return bcrypt.check_password_hash(self.password_hash, raw_password)
+
+    def bump_token_version(self) -> int:
+        """
+        让该账号此前签发的所有 JWT 立刻失效（M10）。
+
+        改密、被停用、角色被调整时调用：令牌里带着签发时的 tv，
+        校验时和库里的 token_version 一比，对不上就 401。
+        只加不减，避免回绕。
+        """
+        self.token_version = int(self.token_version or 0) + 1
+        return self.token_version
 
     def to_dict(self):
         return {

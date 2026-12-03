@@ -12,6 +12,7 @@
     3. 在图上画出标记框和文字（这张图就是上传给后端的「标记图」）
     4. 通过 WiFi 用 multipart 表单 POST 到 /api/device/report（带图）
     5. 每隔一段时间上传当前画面到 /api/device/frame，供网页 MJPEG 看板实时播放
+       （M7 起默认用 raw body 直传 JPEG，见 FRAME_UPLOAD_RAW）
     6. 每 10 秒从 /api/setting/device 拉一次阈值参数，网页改完自动生效
 
 联网方式（NET_MODE）三选一：
@@ -57,6 +58,10 @@ WIFI_PASSWORD = "你的WiFi密码"           # 改成对应密码
 SERVER_HOST = "10.153.180.220"          # 后端所在电脑的局域网 IPv4（本机 WLAN 地址）
 SERVER_PORT = 5000                      # Flask 端口
 DEVICE_TOKEN = "ha6iFSCuM02CxHb1dzoDw6pW1Tno_HkDIYi4HVGDzsk"  # 必须和 backend/.env 里的 DEVICE_TOKEN 一致（2026-11-28 已轮换）
+
+# M7：帧用 raw body（Content-Type: image/jpeg）直传，不再拼 multipart。
+# 后端两种都收；只有接到「还没升级的旧后端」时才需要改成 False。
+FRAME_UPLOAD_RAW = True
 
 # esp32 模式用的串口（OpenMV H7 的 UART3 一般接扩展板的 TX/RX）
 ESP32_UART_ID = 3
@@ -381,17 +386,29 @@ def report_record(fruit_type, result, confidence, area, image_bytes):
 
 
 def upload_frame(image_bytes):
-    """POST /api/device/frame，充当网页 MJPEG 的实时画面源。"""
+    """
+    POST /api/device/frame，充当网页 MJPEG 的实时画面源。
+
+    M7 起改成 raw body 直传：Content-Type: image/jpeg，JPEG 字节直接当请求体。
+    省掉服务端一次 multipart 解析，也省掉板端拼 boundary 的那几百字节。
+    后端两种都收，想退回老方式把 FRAME_UPLOAD_RAW 改成 False 即可（不用重烧服务端）。
+    """
     if not image_bytes:
         return False
 
-    body, boundary = build_multipart({}, image_bytes, filename="frame.jpg")
-    headers = [
-        ("Content-Type", "multipart/form-data; boundary=%s" % boundary),
-        ("X-Device-Token", DEVICE_TOKEN),
-    ]
-
-    resp = http_request("POST", "/api/device/frame", headers, body)
+    if FRAME_UPLOAD_RAW:
+        headers = [
+            ("Content-Type", "image/jpeg"),
+            ("X-Device-Token", DEVICE_TOKEN),
+        ]
+        resp = http_request("POST", "/api/device/frame", headers, image_bytes)
+    else:
+        body, boundary = build_multipart({}, image_bytes, filename="frame.jpg")
+        headers = [
+            ("Content-Type", "multipart/form-data; boundary=%s" % boundary),
+            ("X-Device-Token", DEVICE_TOKEN),
+        ]
+        resp = http_request("POST", "/api/device/frame", headers, body)
     return " 200 " in http_status_line(resp)
 
 

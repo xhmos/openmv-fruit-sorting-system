@@ -46,6 +46,24 @@ def broadcast_record(payload, stream_id):
     socketio.emit("new_record", payload, room=SUPER_ROOM)
 
 
+def _subscribers(room):
+    """
+    房间里当前有多少个连接（M7）。
+
+    flask-socketio 的 manager.rooms 结构是 {namespace: {room: [sid, ...]}}。
+    取不到（版本差异、测试环境没起 socket 服务）时按 1 处理 ——
+    宁可多发一帧，也不能让看板因为这一层优化黑屏。
+    """
+    try:
+        rooms = socketio.server.manager.rooms or {}
+        conns = rooms.get("/", {}).get(room)
+        if conns is None:
+            conns = rooms.get(None, {}).get(room)
+        return len(conns or ())
+    except Exception:
+        return 1
+
+
 def broadcast_frame(payload, stream_id):
     """
     推送一帧实时画面：只发给本流房间 + 总管理员房间。
@@ -53,7 +71,18 @@ def broadcast_frame(payload, stream_id):
     原来这里是全局广播，一个连接都不落。单机演示时看不出来，
     但每来一帧就发给所有人，上千个看板同时开着时会直接把上行带宽吃满。
     前端仍保留「只对当前接入流反应」的过滤，作为兜底。
+
+    M7 再补一条：**房间空着就不发**。没人看的流每帧都在往 Redis 的
+    message_queue 里 publish 一次，4 个 worker 下这是纯浪费；帧上传的吞吐
+    主要就卡在这几次 publish 上。返回实际发出的消息数，方便压测时核对。
     """
+    sent = 0
     if stream_id:
-        socketio.emit("live_frame", payload, room=_stream_room(stream_id))
-    socketio.emit("live_frame", payload, room=SUPER_ROOM)
+        room = _stream_room(stream_id)
+        if _subscribers(room):
+            socketio.emit("live_frame", payload, room=room)
+            sent += 1
+    if _subscribers(SUPER_ROOM):
+        socketio.emit("live_frame", payload, room=SUPER_ROOM)
+        sent += 1
+    return sent
