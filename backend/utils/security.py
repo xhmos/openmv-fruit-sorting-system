@@ -19,6 +19,7 @@ from models import (
     SUPER_ADMIN,
     User,
 )
+from utils import kv
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 
@@ -84,10 +85,7 @@ def _authenticate():
     if user.role == SUPER_ADMIN:
         sid = _explicit_stream_id()
         if sid is not None:
-            from models import Stream
-
-            stream = db.session.get(Stream, sid)
-            if stream is None or not stream.is_active:
+            if not _stream_active(sid):
                 return None, (jsonify(code=404, msg="数据流不存在或已停用"), 404)
 
     return user, None
@@ -103,6 +101,38 @@ def is_super_admin(user=None) -> bool:
     """是否总管理员（跨全部数据流）。"""
     user = user or current_user()
     return bool(user and user.role == SUPER_ADMIN)
+
+
+def _stream_active(sid):
+    """
+    数据流是否存在且启用。
+
+    总管理员带 stream_id 时几乎每个请求都要判断一次，而数据流建好后
+    当前没有任何停用/改名接口，所以结果适合放 Redis 缓存，省掉一次查库。
+    缓存 60 秒：万一有人在库里手工停用了某条流，最多延迟一分钟生效。
+    没有 Redis 时直接查库，行为和以前完全一致。
+    """
+    client = kv.get_client()
+    cache_key = kv.key("stream", sid, "active")
+    if client is not None:
+        try:
+            raw = client.get(cache_key)
+            if raw is not None:
+                return raw == "1"
+        except Exception as exc:
+            kv.mark_failed(exc)
+
+    from models import Stream
+
+    stream = db.session.get(Stream, sid)
+    active = bool(stream and stream.is_active)
+
+    if client is not None:
+        try:
+            client.set(cache_key, "1" if active else "0", ex=60)
+        except Exception:
+            pass
+    return active
 
 
 def _explicit_stream_id():
@@ -151,10 +181,7 @@ def resolve_stream_id(raw=None):
     except (TypeError, ValueError):
         return None, (jsonify(code=400, msg="stream_id 必须是整数"), 400)
 
-    from models import Stream
-
-    stream = db.session.get(Stream, sid)
-    if stream is None or not stream.is_active:
+    if not _stream_active(sid):
         return None, (jsonify(code=404, msg="数据流不存在或已停用"), 404)
     return sid, None
 

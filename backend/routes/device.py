@@ -9,7 +9,15 @@ from flask import Blueprint, Response, current_app, jsonify, request
 from config import Config
 from extensions import db, socketio
 from models import SavedDevice, SortRecord, SUPER_ADMIN, User
-from services.camera_service import get_camera_service, _trigger_arm
+from services.camera_service import (
+    _trigger_arm,
+    claim_stream_lock,
+    get_camera_service,
+    release_stream_lock,
+    request_remote_stop,
+    start_lock_sync,
+    stream_status,
+)
 from services.device_state import build_status, touch
 from utils.security import (
     admin_required,
@@ -167,8 +175,10 @@ def upload_frame():
     # 帧上传也算心跳：板子只推画面不出结果时，也能看到它在线
     touch("frame", request.remote_addr or "", stream_id)
 
-    # 带上流 id，前端才能只对“当前接入流”的帧做出反应
-    socketio.emit("live_frame", {"ts": int(time.time() * 1000), "stream_id": stream_id})
+    # 带上流 id，只推给本流房间与总管理员，不再全站广播
+    from utils.realtime import broadcast_frame
+
+    broadcast_frame({"ts": int(time.time() * 1000), "stream_id": stream_id}, stream_id)
     return jsonify(code=0, msg="ok")
 
 
@@ -290,8 +300,13 @@ def live():
 @device_bp.get("/camera/status")
 @login_required
 def camera_status():
-    """采集服务状态：按当前接入流返回，各流的采集互不干扰。"""
-    return jsonify(code=0, msg="ok", data=get_camera_service(current_stream_id()).status())
+    """
+    采集服务状态：按当前接入流返回，各流的采集互不干扰。
+
+    多 worker 下不能只看本地实例：采集可能跑在别的 worker 里，
+    这里会读 Redis 里那份状态快照，否则刷新几次页面状态就在「运行/停止」之间闪。
+    """
+    return jsonify(code=0, msg="ok", data=stream_status(current_stream_id()))
 
 
 @device_bp.post("/camera/start")
@@ -323,6 +338,13 @@ def camera_start():
         return jsonify(code=400, msg="请先选择要采集的数据流"), 400
 
     service = get_camera_service(sid)
+    # 摄像头是独占硬件：先抢归属锁，抢不到说明别的 worker 正在采这条流
+    if not service.status().get("running") and not claim_stream_lock(sid):
+        return (
+            jsonify(code=409, msg="该数据流已在其它服务实例中采集，请先停止后再启动"),
+            409,
+        )
+
     ok, msg = service.start(
         current_app._get_current_object(),
         source=source,
@@ -336,10 +358,17 @@ def camera_start():
         stream_id=sid,
     )
 
+    if ok:
+        # 起一个续期线程：定期刷新锁 TTL、写状态快照、响应别的 worker 发来的停止请求
+        start_lock_sync(service, sid)
+    else:
+        # 启动失败（比如摄像头被占用）要立刻放锁，否则 60 秒内谁都启动不了
+        release_stream_lock(sid)
+
     write_operation_log("启动摄像头采集", target=source, detail="fps=%d" % fps)
     db.session.commit()
 
-    return jsonify(code=0 if ok else 500, msg=msg, data=service.status())
+    return jsonify(code=0 if ok else 500, msg=msg, data=stream_status(sid))
 
 
 @device_bp.post("/camera/stop")
@@ -350,10 +379,19 @@ def camera_stop():
     if not sid:
         return jsonify(code=400, msg="请先选择要操作的数据流"), 400
     service = get_camera_service(sid)
-    ok, msg = service.stop()
+    if service.status().get("running"):
+        ok, msg = service.stop()
+        release_stream_lock(sid)
+    else:
+        # 本地没在采，可能是别的 worker 在采：发一个停止标记，由持有者自己发现后停
+        if request_remote_stop(sid):
+            ok, msg = True, "已通知采集实例停止"
+        else:
+            ok, msg = False, "当前没有正在运行的采集服务"
+
     write_operation_log("停止摄像头采集", target="camera", detail="stream=%s" % sid)
     db.session.commit()
-    return jsonify(code=0, msg=msg, data=service.status())
+    return jsonify(code=0 if ok else 500, msg=msg, data=stream_status(sid))
 
 
 @device_bp.patch("/camera/config")
@@ -392,6 +430,13 @@ def camera_config():
     if not sid:
         return jsonify(code=400, msg="请先选择要操作的数据流"), 400
     service = get_camera_service(sid)
+    if not service.status().get("running"):
+        # 采集跑在别的 worker 上时，开关状态存在那个进程的内存里，这边改不了
+        if stream_status(sid).get("remote"):
+            return (
+                jsonify(code=409, msg="采集运行在其它服务实例中，请停止后重新启动再调整参数"),
+                409,
+            )
     return jsonify(code=0, msg="ok", data=service.update_switches(**kwargs))
 
 

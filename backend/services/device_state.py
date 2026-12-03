@@ -10,18 +10,22 @@
     原来只有一份全局时间戳，A 流的板子一上报，B 流的看板也跟着标成「在线」，
     总管理员根本分不清是哪条产线在跑。现在按 stream_id 各记一份。
 
-状态存在进程内存里（不做表）：
+状态为什么不落库：
     1. 每帧都写库会把数据库打满，而这类状态本来就允许丢；
-    2. 进程重启后内存清零，但接口会用数据库里最后一条分拣记录兜底，
-       所以重启后不会误报「从没连过设备」。
+    2. 重启后由接口用数据库里最后一条分拣记录兜底，不会误报「从没连过设备」。
 
-线程安全：
-    Flask 多线程 + SocketIO 后台线程都会调用 touch，用锁保护字典写入。
+存储位置（M2 之后）：
+    有 Redis 时写 Redis（hash + TTL），多个 gunicorn worker 看到同一份在线态，
+    任何一个 worker 处理请求都能给出正确答案；
+    没有 Redis 或 Redis 挂了，自动退回进程内字典，行为和单 worker 时一致。
 """
 
+import os
 import threading
 import time
 from datetime import datetime
+
+from utils import kv
 
 _lock = threading.Lock()
 
@@ -42,10 +46,43 @@ _global = dict(_FIELDS, boot_ts=time.time())
 # 各数据流各自的计数：{stream_id: {...}}
 _streams = {}
 
+# Redis key 的 TTL：24 小时。过期后统计归零，在线判定仍有数据库兜底；
+# 不设更长是为了让长期下线的流自动释放 Redis 内存。
+_TTL = 24 * 3600
+
+
+def _sid(stream_id):
+    """统一成整数流 id，空值按 0（全局桶）处理。"""
+    if stream_id in (None, "", 0, "0"):
+        return 0
+    try:
+        return int(stream_id)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _key(sid):
+    return kv.key("dev", sid)
+
+
+def _as_snapshot(raw):
+    """把 Redis 里的字符串字段转回与其他代码一致的数值类型。"""
+    if not raw:
+        return dict(_FIELDS, report_total=0)
+    snap = dict(_FIELDS)
+    try:
+        snap["last_report_ts"] = float(raw.get("last_report_ts") or 0.0)
+        snap["last_frame_ts"] = float(raw.get("last_frame_ts") or 0.0)
+        snap["report_total"] = int(float(raw.get("report_total") or 0))
+    except (TypeError, ValueError):
+        return dict(_FIELDS, report_total=0)
+    snap["last_ip"] = raw.get("last_ip") or ""
+    return snap
+
 
 def _bucket(stream_id, create=True):
-    """取某个流的状态桶；stream_id 为空时返回全局桶。调用方需持有锁。"""
-    if stream_id in (None, "", 0):
+    """取某个流的内存状态桶；stream_id 为空时返回全局桶。调用方需持有锁。"""
+    if stream_id in (None, "", 0, "0"):
         return _global
 
     key = int(stream_id)
@@ -57,9 +94,38 @@ def _bucket(stream_id, create=True):
 
 
 def touch(kind="report", ip="", stream_id=None):
-    """设备有动作时调用。kind = report / frame;stream_id = 设备令牌绑定的流。"""
+    """
+    设备有动作时调用。kind = report / frame；stream_id = 设备令牌绑定的流。
+
+    一次上报同时更新「本流桶」和「全局桶」，这样总管理员在不选流的总览视图里
+    也能看到全站累计，而不是必须切进某条流才看得到数字。
+    """
+    sid = _sid(stream_id)
+    now = time.time()
+    field = "last_frame_ts" if kind == "frame" else "last_report_ts"
+
+    client = kv.get_client()
+    if client is not None:
+        try:
+            pipe = client.pipeline()
+            targets = [_key(sid)]
+            if sid != 0:
+                targets.append(_key(0))
+            for idx, target in enumerate(targets):
+                pipe.hset(target, field, now)
+                if ip:
+                    pipe.hset(target, "last_ip", str(ip)[:50])
+                # 帧不计数：5 fps 下 report_total 会变成噪音，只有识别结果才算一次
+                if kind != "frame":
+                    pipe.hincrby(target, "report_total", 1)
+                pipe.expire(target, _TTL)
+            pipe.execute()
+            return
+        except Exception as exc:
+            kv.mark_failed(exc)
+
+    # ---------- 进程内降级 ----------
     with _lock:
-        now = time.time()
         target = _bucket(stream_id)
         if kind == "frame":
             target["last_frame_ts"] = now
@@ -69,8 +135,7 @@ def touch(kind="report", ip="", stream_id=None):
         if ip:
             target["last_ip"] = str(ip)[:50]
 
-        # 全局桶同时累加，总管理员看全量视图时才有总数
-        if stream_id not in (None, "", 0):
+        if sid != 0:
             _global["last_report_ts"] = now
             if kind == "frame":
                 _global["last_frame_ts"] = now
@@ -81,12 +146,27 @@ def touch(kind="report", ip="", stream_id=None):
 
 
 def memory_snapshot(stream_id=None):
-    """返回指定流（为空则全局）的内存原始时间戳，供接口和数据库兜底值比较。"""
+    """返回指定流（为空则全局）的状态快照，供接口和数据库兜底值比较。"""
+    sid = _sid(stream_id)
+
+    client = kv.get_client()
+    if client is not None:
+        try:
+            raw = client.hgetall(_key(sid))
+            return _as_snapshot(raw)
+        except Exception as exc:
+            kv.mark_failed(exc)
+
     with _lock:
         bucket = _bucket(stream_id, create=False)
         if bucket is None:
             return dict(_FIELDS, report_total=0)
         return dict(bucket)
+
+
+def backend_name():
+    """当前状态存在哪：redis / memory。给 /api/metrics 之类的可观测接口用。"""
+    return "redis" if kv.available() else "memory"
 
 
 def _fmt(ts):
@@ -99,7 +179,7 @@ def build_status(offline_seconds, db_last_ts=0.0, db_last_ip="", stream_id=None)
     """
     组装成前端直接能用的状态。
 
-    db_last_ts：数据库里最后一条分拣记录的时间戳（秒），进程重启后用它兜底，
+    db_last_ts：数据库里最后一条分拣记录的时间戳（秒）。Redis 过期或进程重启后用它兜底，
                否则每次重启前端都会显示「从未收到数据」。
     stream_id：指定流时只看这条流的数据；为空时看全局汇总。
     """
@@ -144,6 +224,6 @@ def build_status(offline_seconds, db_last_ts=0.0, db_last_ip="", stream_id=None)
         "last_ip": ip,
         "report_total": snap["report_total"],
         "offline_seconds": offline_seconds,
-        "source": "memory" if snap["last_report_ts"] or snap["last_frame_ts"] else "db",
+        "source": backend_name() if snap["last_report_ts"] or snap["last_frame_ts"] else "db",
         "stream_id": stream_id,
     }

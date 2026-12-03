@@ -2,6 +2,34 @@
 # 包含：后端 Flask 容器、前端 Nginx 容器；MySQL 使用服务器本机已安装的数据库。
 
 services:
+  # ---------- 共享状态（M2/M3） ----------
+  # 存三样东西：设备在线态、采集归属锁、SocketIO/限流的跨进程计数。
+  # 不落盘（appendonly no）：这些数据本来就是「当前状态」，重启后由数据库兜底。
+  redis:
+    image: redis:7-alpine
+    container_name: fruit-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
   # ---------- 后端服务 ----------
   backend:
     build:
@@ -35,6 +63,14 @@ services:
       # 安全事件合并窗口 / 保留天数
       SECURITY_MERGE_WINDOW: "60"
       SECURITY_EVENT_KEEP_DAYS: "90"
+      # 共享存储：SocketIO 跨进程转发、限流计数、设备在线态、采集归属锁
+      REDIS_URL: redis://redis:6379/0
+      ENABLE_REDIS_STATE: "1"
+      # 多 worker：只有在 Redis 就绪后才有意义；SocketIO 靠 message_queue 跨 worker 广播
+      WEB_CONCURRENCY: "4"
+    depends_on:
+      redis:
+        condition: service_healthy
     volumes:
       # 上传图片持久化到宿主机，容器重建不丢图
       - ./backend/uploads:/app/backend/uploads
@@ -66,7 +102,10 @@ services:
       # 网关层审计日志落盘，供后端读取统计（只写 400/444 这类畸形请求，增长很慢）
       - ./logs/nginx:/var/log/nginx/audit
     depends_on:
-      - backend
+      backend:
+        condition: service_started
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     logging:
       driver: json-file

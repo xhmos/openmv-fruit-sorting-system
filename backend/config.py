@@ -72,9 +72,13 @@ class Config:
         f"@{DB_HOST}:{DB_PORT}/{DB_NAME}?charset=utf8mb4"
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # 多 worker 后连接数是乘法：4 worker × (5 常驻 + 5 峰值) ≈ 40 条，
+    # 不设上限的话默认 5+10 会变成 60 条，加上 MySQL 自己的开销容易顶到 max_connections。
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
         "pool_recycle": 280,
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "5")),
     }
 
     # ---------- 设备接入令牌（OpenMV 上报用） ----------

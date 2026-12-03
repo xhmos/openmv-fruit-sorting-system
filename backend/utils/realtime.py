@@ -7,8 +7,8 @@
     · 一级 / 二级操作员加入自己所属流的房间，只能收到本流新记录；
     · 未加入任何流房间的连接，不会收到按房间推送的业务事件。
 
-注意：物理摄像头实时画面（live_frame / MJPEG 流）是全局硬件通道，
-本轮不按流隔离，仍走全局广播；这里只隔离「分拣记录」这类业务事件。
+注意：物理摄像头实时画面（live_frame）原先走全局广播，M3 之后同样收窄为
+「本流房间 + 总管理员房间」，靠 message_queue 转发到其它 worker 上的连接。
 """
 
 from extensions import socketio
@@ -44,3 +44,16 @@ def broadcast_record(payload, stream_id):
     if stream_id:
         socketio.emit("new_record", payload, room=_stream_room(stream_id))
     socketio.emit("new_record", payload, room=SUPER_ROOM)
+
+
+def broadcast_frame(payload, stream_id):
+    """
+    推送一帧实时画面：只发给本流房间 + 总管理员房间。
+
+    原来这里是全局广播，一个连接都不落。单机演示时看不出来，
+    但每来一帧就发给所有人，上千个看板同时开着时会直接把上行带宽吃满。
+    前端仍保留「只对当前接入流反应」的过滤，作为兜底。
+    """
+    if stream_id:
+        socketio.emit("live_frame", payload, room=_stream_room(stream_id))
+    socketio.emit("live_frame", payload, room=SUPER_ROOM)

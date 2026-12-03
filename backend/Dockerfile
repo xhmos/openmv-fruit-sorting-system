@@ -45,9 +45,12 @@ RUN mkdir -p uploads
 EXPOSE 5000
 
 # 生产模式：gunicorn + eventlet worker（eventlet 原生支持 WebSocket/长连接）
-# -w 1：SocketIO 有状态推送，单 worker 避免跨进程会话问题；--worker-tmp-dir 避免 /dev/shm 限制
+# -w 由 WEB_CONCURRENCY 控制：配置了 Redis 才能开多 worker（SocketIO 需要
+# message_queue 跨进程转发），没配 Redis 时保持 1，行为与原来一致。
+# 用 sh -c + exec 让 gunicorn 成为 PID 1，docker stop 时信号能正常传给 worker。
 ENV FLASK_DEBUG=0 \
     HOST=0.0.0.0 \
-    PORT=5000
+    PORT=5000 \
+    WEB_CONCURRENCY=1
 
-CMD ["gunicorn", "-k", "eventlet", "-w", "1", "-b", "0.0.0.0:5000", "--worker-tmp-dir", "/dev/shm", "--timeout", "120", "wsgi:app"]
+CMD ["sh", "-c", "exec gunicorn -k eventlet -w ${WEB_CONCURRENCY} -b 0.0.0.0:5000 --worker-tmp-dir /dev/shm --timeout 120 wsgi:app"]

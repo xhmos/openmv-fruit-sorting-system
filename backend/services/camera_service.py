@@ -25,9 +25,13 @@
 """
 
 import collections
+import json
 import os
+import socket
 import threading
 import time
+
+from utils import kv
 from datetime import datetime
 
 import cv2
@@ -604,4 +608,167 @@ def get_camera_service(stream_id=None):
         service = CameraService()
         _services[key] = service
     return service
+
+
+# ---------------------------------------------------------------- 跨 worker 归属（M2）
+#
+# 采集是「独占硬件」的操作：一个摄像头同一时刻只能被一个进程打开。
+# 多 worker 之后每个 worker 都有各自的 CameraService 实例，如果不加归属锁，
+# A worker 和 B worker 可能同时去开同一个摄像头，后开的必然失败，
+# 前端表现为「点了启动，状态闪一下又变回未运行」。
+#
+# 规则：
+#   启动前 SET NX 抢锁（带 TTL，靠后台线程续期）；
+#   抢不到就说明别的实例在采，直接告诉前端「已在采集中」；
+#   停止时如果自己不是 owner，写一个 stop 标记，由 owner 的续期线程发现后自停。
+
+_SYNC_INTERVAL = 15   # 续期/状态同步间隔（秒）
+_LOCK_TTL = 60        # 锁 TTL：实例崩溃后最多 60 秒自动释放
+
+
+def _worker_id():
+    """进程唯一标识，用于判断锁是不是自己的。"""
+    return "%s:%s" % (socket.gethostname(), os.getpid())
+
+
+def _lock_key(stream_id):
+    return kv.key("cam", stream_id, "lock")
+
+
+def _state_key(stream_id):
+    return kv.key("cam", stream_id, "state")
+
+
+def _stop_key(stream_id):
+    return kv.key("cam", stream_id, "stop")
+
+
+def claim_stream_lock(stream_id):
+    """
+    启动采集前抢占归属权。返回 True 表示可以启动。
+
+    没有 Redis 时永远返回 True，保持单进程原有行为。
+    """
+    client = kv.get_client()
+    if client is None:
+        return True
+    try:
+        key = _lock_key(stream_id)
+        if client.set(key, _worker_id(), nx=True, ex=_LOCK_TTL):
+            return True
+        # 锁是自己的但过期了（比如上一轮续期失败），重新续上继续用
+        if client.get(key) == _worker_id():
+            client.expire(key, _LOCK_TTL)
+            return True
+        return False
+    except Exception as exc:
+        kv.mark_failed(exc)
+        return True
+
+
+def release_stream_lock(stream_id):
+    """停止采集后释放锁与状态快照。只删自己的锁，避免误删别人的。"""
+    client = kv.get_client()
+    if client is None:
+        return
+    try:
+        key = _lock_key(stream_id)
+        if client.get(key) == _worker_id():
+            client.delete(key)
+        client.delete(_state_key(stream_id))
+    except Exception as exc:
+        kv.mark_failed(exc)
+
+
+def _write_state(stream_id, status):
+    """把本地状态快照写到 Redis，供别的 worker 的 status 请求读到。"""
+    client = kv.get_client()
+    if client is None:
+        return
+    try:
+        client.set(
+            _state_key(stream_id),
+            json.dumps(status, ensure_ascii=False, default=str),
+            ex=_LOCK_TTL * 4,
+        )
+    except Exception as exc:
+        kv.mark_failed(exc)
+
+
+def _read_state(stream_id):
+    client = kv.get_client()
+    if client is None:
+        return None
+    try:
+        raw = client.get(_state_key(stream_id))
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
+def request_remote_stop(stream_id):
+    """给持有采集权的实例发停止请求。返回 True 表示信号已写入。"""
+    client = kv.get_client()
+    if client is None:
+        return False
+    try:
+        client.set(_stop_key(stream_id), _worker_id(), ex=_LOCK_TTL)
+        return True
+    except Exception as exc:
+        kv.mark_failed(exc)
+        return False
+
+
+def start_lock_sync(service, stream_id):
+    """
+    启动后台同步线程：锁续期 + 状态快照 + 检查远程停止请求。
+
+    线程在采集停止（或发现停止请求）后自行退出，不会泄漏。
+    """
+    client = kv.get_client()
+    if client is None:
+        return None
+
+    def _loop():
+        while True:
+            time.sleep(_SYNC_INTERVAL)
+            try:
+                status = service.status()
+                if not status.get("running"):
+                    break
+                if client.get(_stop_key(stream_id)):
+                    client.delete(_stop_key(stream_id))
+                    service.stop()
+                    break
+                if client.get(_lock_key(stream_id)) == _worker_id():
+                    client.expire(_lock_key(stream_id), _LOCK_TTL)
+                    _write_state(stream_id, status)
+            except Exception as exc:
+                kv.mark_failed(exc)
+                break
+        release_stream_lock(stream_id)
+
+    thread = threading.Thread(
+        target=_loop, name="camera-lock-sync-%s" % stream_id, daemon=True
+    )
+    thread.start()
+    return thread
+
+
+def stream_status(stream_id):
+    """
+    按当前接入流给出采集状态。
+
+    本地实例在采集就直接返回本地的；否则读别的 worker 写的快照——
+    否则多 worker 下「每次刷新状态都可能落到不同的 worker」，
+    前端会看到状态在自己闪。
+    """
+    local = get_camera_service(stream_id).status()
+    if local.get("running"):
+        return local
+    remote = _read_state(stream_id)
+    if remote and remote.get("running"):
+        remote["remote"] = True
+        return remote
+    return local
 
