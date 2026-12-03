@@ -39,11 +39,17 @@ try:
 except ImportError:
     import json                   # 部分固件只有标准 json
 
+# 机械臂 / 主控串口通信模块（同目录下的 arm_link.py）
+try:
+    import arm_link
+except ImportError:
+    arm_link = None
+
 
 # ==============================================================================
 # 一、必须改的配置：网络与服务器
 # ==============================================================================
-NET_MODE = "wlan"                       # "wlan" / "esp32" / "none"
+NET_MODE = "none"                       # "wlan" / "esp32" / "none"（本机联调：无 WiFi 扩展板，先 none 只取图调阈值；联网前改回 "wlan"）
 
 WIFI_SSID = "你的WiFi名"                 # 改成板子要连的 WiFi 名称
 WIFI_PASSWORD = "你的WiFi密码"           # 改成对应密码
@@ -55,6 +61,25 @@ DEVICE_TOKEN = "ha6iFSCuM02CxHb1dzoDw6pW1Tno_HkDIYi4HVGDzsk"  # 必须和 backen
 # esp32 模式用的串口（OpenMV H7 的 UART3 一般接扩展板的 TX/RX）
 ESP32_UART_ID = 3
 ESP32_UART_BAUD = 115200
+
+# ==============================================================================
+# 机械臂 / 主控串口配置（实验六：OpenMV -> STM32 主控 -> 六自由度机械臂）
+# ==============================================================================
+# 独立于 ESP32 联网通道：这一路把「识别结果 + 坐标 + CLASS 回放指令」发给执行端。
+# ARM_UART_ID 与 ESP32_UART_ID 用同一个物理串口时也可以，两路报文互不解析；
+# 若板子同时挂 ESP32 和机械臂，建议把机械臂接到另一个空闲串口，错开编号。
+ARM_UART_ID = 3
+ARM_UART_BAUD = 115200
+ARM_USE_BINARY = True          # 是否发送表6 二进制定长帧（0xAA55 + CRC8）给主控
+ARM_USE_TEXT = True            # 是否发送 CLASS01/02 文本回放指令给机械臂
+ARM_COOLDOWN_MS = 3000         # 同一动作最小下发间隔，防止夹爪重复抓取抖动
+
+# 类别 -> 机械臂脚本（CLASS01 东向 / CLASS02 西向）。
+# 与 arm_link.CLASS_MAP 保持一致；这里只做读取覆盖，不改默认映射。
+ARM_CLASS_OVERRIDE = {
+    # "apple": "CLASS01",
+    # "banana": "CLASS02",
+}
 
 
 # ==============================================================================
@@ -97,6 +122,7 @@ _state = {
 }
 
 _uart = None
+_arm = None                    # 机械臂串口链路（arm_link.ArmLink 实例）
 
 
 # ==============================================================================
@@ -475,9 +501,33 @@ def judge(blob):
 # ==============================================================================
 # 十一、主循环
 # ==============================================================================
+def init_arm():
+    """初始化机械臂串口链路；模块缺失或串口不可用时降级为不动作，不影响识别。"""
+    global _arm
+    if arm_link is None:
+        log("未找到 arm_link.py，机械臂通道关闭")
+        return
+    # 允许用覆盖表改类别映射
+    if ARM_CLASS_OVERRIDE:
+        arm_link.CLASS_MAP.update(ARM_CLASS_OVERRIDE)
+    _arm = arm_link.ArmLink(
+        uart_id=ARM_UART_ID,
+        baud=ARM_UART_BAUD,
+        use_binary=ARM_USE_BINARY,
+        use_text=ARM_USE_TEXT,
+        cooldown_ms=ARM_COOLDOWN_MS,
+    )
+    if _arm.init():
+        log("机械臂串口就绪 UART%d @%d（二进制=%s 文本回放=%s）"
+            % (ARM_UART_ID, ARM_UART_BAUD, ARM_USE_BINARY, ARM_USE_TEXT))
+    else:
+        log("机械臂串口未就绪，本次只识别不驱动")
+
+
 def main():
     init_camera()
     init_network()
+    init_arm()
     pull_settings()
     _state["last_pull_ms"] = ticks_now()
 
@@ -524,11 +574,21 @@ def main():
 
         if need_report:
             _state["last_report_ms"] = now
+
+            # ---- 触发机械臂：把类别/结果/坐标下发给主控与机械臂 ----
+            # 坐标取色块中心（OpenMV 像素坐标），主控需要 mm 时按台面标定换算。
+            if _arm is not None and blob is not None:
+                _arm.trigger_arm(fruit, result, confidence, blob.cx(), blob.cy())
+
             if NET_MODE == "esp32":
                 push_to_esp32(fruit, result, confidence, area)
             elif NET_MODE == "wlan":
                 ensure_network()
                 report_record(fruit, result, confidence, area, jpeg)
+
+        # ---- 定时给主控发心跳，证明板子在线 ----
+        if _arm is not None:
+            _arm.send_heartbeat()
 
         if need_frame and jpeg:
             _state["last_frame_ms"] = now

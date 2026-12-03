@@ -16,6 +16,12 @@ const routes = [
     meta: { title: '登录', public: true },
   },
   {
+    path: '/register',
+    name: 'Register',
+    component: () => import('../views/Register.vue'),
+    meta: { title: '注册', public: true },
+  },
+  {
     path: '/',
     component: () => import('../layout/index.vue'),
     // 不管有没有登录，从根地址进来都先看产品介绍页；
@@ -41,29 +47,44 @@ const routes = [
         meta: { title: '参数配置' },
       },
       {
+        // 模型训练指南：纯静态操作手册，登录后可见，训练仍在本机 train_env 完成
+        path: 'train-guide',
+        name: 'TrainGuide',
+        component: () => import('../views/TrainGuide.vue'),
+        meta: { title: '训练指南' },
+      },
+      {
         path: 'device',
         name: 'DeviceConnect',
         component: () => import('../views/Device.vue'),
         meta: { title: '设备连接' },
       },
       {
+        path: 'arm-template',
+        name: 'ArmTemplate',
+        component: () => import('../views/ArmTemplate.vue'),
+        meta: { title: '动作模板' },
+      },
+      {
         path: 'user',
         name: 'UserManage',
         component: () => import('../views/UserManage.vue'),
-        meta: { title: '用户管理', admin: true },
+        // 总管理员 + 一级管理员可见（一级只管本流二级）
+        meta: { title: '用户管理', staff: true },
       },
       {
         path: 'security',
         name: 'SecurityCenter',
         component: () => import('../views/Security.vue'),
-        meta: { title: '安全中心', admin: true },
+        // 安全中心仅总管理员可见，一级 / 二级均不显示
+        meta: { title: '安全中心', super: true },
       },
       {
-        // 操作日志：自己人干了什么（改参数、删记录、重置密码）
+        // 操作日志：总管理员看全部，一级看本流
         path: 'operations',
         name: 'Operations',
         component: () => import('../views/OperationLog.vue'),
-        meta: { title: '操作日志', admin: true },
+        meta: { title: '操作日志', staff: true },
       },
       {
         path: 'profile',
@@ -96,7 +117,12 @@ router.beforeEach((to) => {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
 
-  if (to.meta.admin && !store.isAdmin) {
+  // 安全中心仅总管理员
+  if (to.meta.super && !store.isSuperAdmin) {
+    return { path: '/dashboard' }
+  }
+  // 用户管理 / 操作日志：总管理员 + 一级管理员
+  if (to.meta.staff && !store.isAdmin) {
     return { path: '/dashboard' }
   }
 

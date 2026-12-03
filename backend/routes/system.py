@@ -29,11 +29,19 @@ import urllib.request
 from datetime import datetime
 from urllib.parse import urlparse
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 from extensions import db
-from models import SavedDevice
-from utils.security import admin_required, login_required, sanitize_text, write_operation_log
+from models import GROUP_ADMIN, SavedDevice, SUPER_ADMIN
+from utils.security import (
+    admin_required,
+    apply_stream_scope,
+    current_stream_id,
+    ensure_same_stream,
+    login_required,
+    sanitize_text,
+    write_operation_log,
+)
 from utils.security_guard import record_event
 
 system_bp = Blueprint("system", __name__)
@@ -379,8 +387,11 @@ _DEV_TYPES = ("camera", "serial", "stream")
 @system_bp.get("/saved")
 @login_required
 def list_saved():
-    """已保存的设备列表。"""
-    items = SavedDevice.query.order_by(SavedDevice.id.asc()).all()
+    """已保存的设备列表（按当前用户所属数据流过滤）。"""
+    stmt = apply_stream_scope(
+        db.select(SavedDevice), SavedDevice
+    ).order_by(SavedDevice.id.asc())
+    items = db.session.execute(stmt).scalars().all()
     return jsonify(code=0, msg="ok", data={"items": [d.to_dict() for d in items]})
 
 
@@ -402,12 +413,20 @@ def create_saved():
     if not name:
         name = target
 
-    exists = SavedDevice.query.filter_by(dev_type=dev_type, target=target).first()
+    # 设备归属当前数据流；总管理员未选定流时拒绝写入，不产生无主设备
+    sid = current_stream_id()
+    if not sid:
+        return jsonify(code=400, msg="请先选择要归属的数据流"), 400
+
+    exists = SavedDevice.query.filter_by(
+        stream_id=sid, dev_type=dev_type, target=target
+    ).first()
     if exists:
         return jsonify(code=400, msg="这个设备已经在列表里了"), 400
 
     dev = SavedDevice(
-        name=name, dev_type=dev_type, target=target, note=note, auto_connect=auto_connect
+        name=name, dev_type=dev_type, target=target, note=note,
+        auto_connect=auto_connect, stream_id=sid,
     )
     db.session.add(dev)
     db.session.flush()
@@ -433,6 +452,9 @@ def delete_saved(dev_id):
     dev = db.session.get(SavedDevice, dev_id)
     if dev is None:
         return jsonify(code=404, msg="设备不存在或已被删除"), 404
+    dev, error = ensure_same_stream(dev)
+    if error:
+        return error
 
     write_operation_log("删除设备", target=dev.target, detail=dev.name)
     db.session.delete(dev)
@@ -447,6 +469,9 @@ def connect_saved(dev_id):
     dev = db.session.get(SavedDevice, dev_id)
     if dev is None:
         return jsonify(code=404, msg="设备不存在或已被删除"), 404
+    dev, error = ensure_same_stream(dev)
+    if error:
+        return error
 
     ok, message = _probe(dev.dev_type, dev.target)
     dev.last_status = "ok" if ok else "fail"
@@ -467,6 +492,9 @@ def update_saved(dev_id):
     dev = db.session.get(SavedDevice, dev_id)
     if dev is None:
         return jsonify(code=404, msg="设备不存在或已被删除"), 404
+    dev, error = ensure_same_stream(dev)
+    if error:
+        return error
 
     body = request.get_json(silent=True) or {}
     if "auto_connect" in body:
@@ -482,3 +510,138 @@ def probe_unknown():
     body = request.get_json(silent=True) or {}
     ok, message = _probe(body.get("dev_type"), body.get("target"))
     return jsonify(code=0, msg="ok", data={"ok": ok, "message": message})
+
+
+# ======================= 机械臂串口扫描 =======================
+
+# 机械臂 / 控制板常见关键词（命中即标记为「疑似机械臂」）
+_ARM_HINTS = ("CH340", "CH341", "CP210", "FT232", "PL2303", "YH", "ROBOT",
+              "ARM", "UART", "SERIAL", "ESP32", "STM32", "OPENMV")
+
+
+def _list_serial_ports():
+    """
+    列出系统串口。优先用 pyserial 的 serial.tools.list_ports（能拿到 VID/PID/芯片名），
+    没装 pyserial 时回退到已有 PnP 扫描结果。返回端口字典列表。
+    """
+    ports = []
+    try:
+        from serial.tools import list_ports
+        for info in list_ports.comports():
+            name = " - ".join(x for x in (info.description, info.manufacturer) if x) or info.device
+            ports.append({
+                "port": (info.device or "").upper(),
+                "name": name,
+                "chip": _classify_port(name)[0],
+                "hint": _classify_port(name)[1],
+                "status": "OK",
+                "manufacturer": info.manufacturer or "",
+                "vid": ("%04X" % info.vid) if info.vid else "",
+                "pid": ("%04X" % info.pid) if info.pid else "",
+            })
+    except ImportError:
+        # 没装 pyserial：复用 PnP 枚举结果，只保留带 COM 号的串口
+        data, _ = _scan_cached()
+        for p in data.get("ports") or []:
+            if p.get("port"):
+                ports.append({
+                    "port": p["port"],
+                    "name": p.get("name", ""),
+                    "chip": p.get("chip", ""),
+                    "hint": p.get("hint", ""),
+                    "status": p.get("status", "Unknown"),
+                    "manufacturer": "",
+                    "vid": "",
+                    "pid": "",
+                })
+
+    # 排序：按 COM 号
+    ports.sort(key=lambda p: (p["port"] == "", p["port"]))
+    return ports
+
+
+def _is_arm_like(port_item):
+    """判断一个串口是不是疑似机械臂 / 控制板（排除纯蓝牙虚拟口）。"""
+    text = " ".join([port_item.get("name", ""), port_item.get("chip", ""),
+                     port_item.get("manufacturer", "")]).upper()
+    if "蓝牙" in port_item.get("name", "") or "BLUETOOTH" in text:
+        return False
+    return any(k in text for k in _ARM_HINTS)
+
+
+@system_bp.get("/arm/permission")
+@login_required
+def arm_permission():
+    """
+    返回当前登录用户对机械臂功能的权限身份。
+    前端进页面先调这个判断按钮该不该点亮；真正的权限以后端二次校验为准。
+    """
+    user = g.current_user
+    # 流内管理员及以上（总管理员 / 一级）可连接、保存、下发
+    is_admin = user.role in (SUPER_ADMIN, GROUP_ADMIN)
+    return jsonify(code=0, msg="ok", data={
+        "logged_in": True,
+        "is_admin": is_admin,
+        "username": user.username,
+        "role": user.role,
+        "can_scan": True,          # 已登录即可扫描查看
+        "can_connect": is_admin,   # 连接/保存/下发仅管理员
+    })
+
+
+@system_bp.get("/arm/ports")
+@login_required
+def list_arm_ports():
+    """
+    扫描机械臂/控制板串口（已登录用户可查看）。
+
+    权限口径（与「我的设备」保持一致）：
+        · 扫描、查看端口列表 —— 任意已登录用户（admin / operator）；
+        · 真正连接、保存、下发动作 —— 仅管理员。
+    接口在响应里带回当前用户身份和角色，前端据此决定按钮是否可用。
+
+    安全边界：只枚举设备列表，不打开串口、不发指令，不会让机械臂动作。
+    """
+    user = g.current_user
+    is_admin = user.role in (SUPER_ADMIN, GROUP_ADMIN)
+
+    force = (request.args.get("force") or "").lower() in ("1", "true", "yes")
+    if force:
+        # 强制重扫：清掉 20 秒缓存再枚举
+        _CACHE["at"] = 0.0
+        _CACHE["data"] = None
+
+    all_ports = _list_serial_ports()
+    arm_ports = [p for p in all_ports if _is_arm_like(p)]
+
+    # 给每条打上「疑似机械臂」标记，并附一个人话说明
+    for p in arm_ports:
+        p["arm_like"] = True
+    for p in all_ports:
+        p.setdefault("arm_like", False)
+
+    return jsonify(code=0, msg="ok", data={
+        "permission": {
+            "logged_in": True,
+            "is_admin": is_admin,
+            "username": user.username,
+            "role": user.role,
+            "can_connect": is_admin,   # 连接/保存/下发需要管理员
+        },
+        "arms": arm_ports,             # 疑似机械臂/控制板串口
+        "all_ports": all_ports,         # 全部串口（含蓝牙等无关项）
+        "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "serial_lib": "pyserial" if _pyserial_available() else "pnp-fallback",
+        "tips": [
+            "扫描只读取设备列表，不打开串口、不发送指令，不会让机械臂动作。",
+            "连接、保存设备或下发分拣动作需要管理员权限；操作员只能查看。",
+        ],
+    })
+
+
+def _pyserial_available():
+    try:
+        import serial  # noqa: F401
+        return True
+    except ImportError:
+        return False

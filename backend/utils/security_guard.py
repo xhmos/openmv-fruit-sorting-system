@@ -26,10 +26,12 @@ import time
 from datetime import datetime
 
 from flask import g, request, has_request_context
+from sqlalchemy import func, select
 
 from config import Config
 from extensions import db
 from models import SecurityEvent
+from utils.system_config import KEY_EVENT_LIMIT, get_int
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +214,38 @@ def _safe_str(value, limit):
     return (str(value or ""))[:limit]
 
 
+def _enforce_row_limit(conn):
+    """
+    写入新事件前把表条数压到上限以内，超出部分按「最旧先删」淘汰。
+
+    与每日按天清理互补：按天清理是兜底，这条是硬上限——即使攻击都在
+    保留期内，表也不会无限增长。conn 为 record_event 里打开的独立连接，
+    随外层事务一起提交/回滚。上限由总管理员配置，未配置回退默认值。
+    """
+    max_rows = get_int(KEY_EVENT_LIMIT)
+    if max_rows <= 0:
+        return
+    total = conn.execute(
+        select(func.count()).select_from(SecurityEvent.__table__)
+    ).scalar()
+    # 注意：淘汰发生在插入新条目之前，这里要给即将写入的这一条预留空位，
+    # 否则按「当前条数已达上限」判断时仍会再放进一条，导致表永久超出上限 1 条。
+    if total >= max_rows:
+        # 先删到 max_rows - 1，插入新条目后正好等于上限
+        overflow = total - (max_rows - 1)
+        old_ids = conn.execute(
+            select(SecurityEvent.__table__.c.id)
+            .order_by(SecurityEvent.__table__.c.last_time.asc())
+            .limit(overflow)
+        ).scalars().all()
+        if old_ids:
+            conn.execute(
+                SecurityEvent.__table__.delete().where(
+                    SecurityEvent.__table__.c.id.in_(old_ids)
+                )
+            )
+
+
 def record_event(event_type, detail="", severity=None, username="", status_code=None,
                  ip=None, path=None, method=None, user_agent=None):
     """
@@ -280,6 +314,8 @@ def record_event(event_type, detail="", severity=None, username="", status_code=
             "last_time": datetime.now(),
         }
         with db.engine.begin() as conn:
+            # 先按条数硬上限淘汰最旧事件，再插入新事件，保证表不超量增长
+            _enforce_row_limit(conn)
             result = conn.execute(SecurityEvent.__table__.insert().values(**payload))
             new_id = result.inserted_primary_key[0] if result.inserted_primary_key else None
 

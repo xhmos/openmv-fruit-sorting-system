@@ -80,6 +80,14 @@ class Config:
     # ---------- 设备接入令牌（OpenMV 上报用） ----------
     DEVICE_TOKEN = os.getenv("DEVICE_TOKEN", "openmv-device-2026")
 
+    # ---------- 机械臂（YH-24 / Yeahbot）串口 ----------
+    # ARM_PORT 留空时不打开串口，只在日志打印本该下发的动作指令（演练用）。
+    ARM_PORT = os.getenv("ARM_PORT", "")
+    ARM_BAUD = int(os.getenv("ARM_BAUD", "115200"))
+    ARM_COOLDOWN_MS = int(os.getenv("ARM_COOLDOWN_MS", "4000"))
+    # True 时即使连上串口也只打印不发送，防止调试时机械臂乱动
+    ARM_DRY_RUN = os.getenv("ARM_DRY_RUN", "1").lower() in ("1", "true", "yes", "on")
+
 
     # ---------- 上传 ----------
     UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
@@ -97,6 +105,8 @@ class Config:
     SECURITY_MERGE_WINDOW = int(os.getenv("SECURITY_MERGE_WINDOW", "60"))
     # 安全事件保留天数，超出的由每日清理线程删除
     SECURITY_EVENT_KEEP_DAYS = int(os.getenv("SECURITY_EVENT_KEEP_DAYS", "90"))
+    # 安全事件表条数硬上限：超过后从最旧的记录开始淘汰，防止被高频扫描写爆库；0 表示不限制
+    SECURITY_EVENT_MAX_ROWS = int(os.getenv("SECURITY_EVENT_MAX_ROWS", "5000"))
 
     # ---------- 设备在线判定 ----------
     # 超过这么多秒没有任何上报（分拣结果或实时帧），就在看板上标成离线。
@@ -111,3 +121,8 @@ class Config:
     # ---------- 首次启动自动创建的管理员 ----------
     DEFAULT_ADMIN_USER = os.getenv("DEFAULT_ADMIN_USER", "admin")
     DEFAULT_ADMIN_PASSWORD = os.getenv("DEFAULT_ADMIN_PASSWORD", "admin123")
+
+    # ---------- 开放注册名额 ----------
+    # 允许通过注册接口创建的数据流（一级管理员）总数上限，不含系统默认流；
+    # 达到上限后新注册被拒绝，防止被刷出大量账号 / 数据流把数据库撑爆；0 表示不限制
+    MAX_REGISTER_STREAMS = int(os.getenv("MAX_REGISTER_STREAMS", "20"))

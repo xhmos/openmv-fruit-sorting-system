@@ -51,6 +51,12 @@ try:
 except ImportError:
     raise SystemExit("当前固件没有 tf 模块。请把 OpenMV 固件升级到 4.5.0 以上。")
 
+# 机械臂 / 主控串口通信模块（与 main.py 同目录的 arm_link.py）
+try:
+    import arm_link
+except ImportError:
+    arm_link = None
+
 
 # ==============================================================================
 # 一、必须改的配置
@@ -72,6 +78,14 @@ REPORT_COOLDOWN_MS = 2500               # 同一个目标最短重复上报间�
 FRAME_INTERVAL_MS = 800                 # 实时帧上传间隔（网页看板用）
 SETTING_PULL_MS = 10000
 
+# 机械臂 / 主控串口配置（实验六，与 main.py 保持一致）
+ARM_UART_ID = 3
+ARM_UART_BAUD = 115200
+ARM_USE_BINARY = True
+ARM_USE_TEXT = True
+ARM_COOLDOWN_MS = 3000
+ARM_CLASS_OVERRIDE = {}
+
 
 _state = {
     "network_ready": False,
@@ -81,6 +95,8 @@ _state = {
     "ok_count": 0,
     "fail_count": 0,
 }
+
+_arm = None                            # 机械臂串口链路（arm_link.ArmLink 实例）
 
 
 # ==============================================================================
@@ -386,6 +402,27 @@ def classify_best(net, img, labels):
 # ==============================================================================
 # 六、主循环
 # ==============================================================================
+def init_arm():
+    """初始化机械臂串口链路；模块缺失或串口不可用时降级为不动作。"""
+    global _arm
+    if arm_link is None:
+        log("未找到 arm_link.py，机械臂通道关闭")
+        return
+    if ARM_CLASS_OVERRIDE:
+        arm_link.CLASS_MAP.update(ARM_CLASS_OVERRIDE)
+    _arm = arm_link.ArmLink(
+        uart_id=ARM_UART_ID,
+        baud=ARM_UART_BAUD,
+        use_binary=ARM_USE_BINARY,
+        use_text=ARM_USE_TEXT,
+        cooldown_ms=ARM_COOLDOWN_MS,
+    )
+    if _arm.init():
+        log("机械臂串口就绪 UART%d @%d" % (ARM_UART_ID, ARM_UART_BAUD))
+    else:
+        log("机械臂串口未就绪，本次只识别不驱动")
+
+
 def main():
     labels = load_labels(LABELS_PATH)
     if not labels:
@@ -393,6 +430,7 @@ def main():
 
     init_camera()
     net = init_model()
+    init_arm()
 
     if NET_MODE == "wlan":
         init_network()
@@ -437,10 +475,22 @@ def main():
         if need_report or need_frame:
             jpeg = capture_jpeg(img)
 
-        if need_report and NET_MODE == "wlan":
+        if need_report:
             _state["last_report_ms"] = now
-            ensure_network()
-            report_record(name, result, conf, area, jpeg)
+
+            # 触发机械臂：类别/结果/中心坐标下发给主控与机械臂
+            if _arm is not None and rect is not None:
+                cx = rect[0] + rect[2] // 2
+                cy = rect[1] + rect[3] // 2
+                _arm.trigger_arm(name, result, conf, cx, cy)
+
+            if NET_MODE == "wlan":
+                ensure_network()
+                report_record(name, result, conf, area, jpeg)
+
+        # 定时心跳，证明板子在线
+        if _arm is not None:
+            _arm.send_heartbeat()
 
         if need_frame and jpeg and NET_MODE == "wlan":
             _state["last_frame_ms"] = now

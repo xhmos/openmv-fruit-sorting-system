@@ -531,6 +531,17 @@ npm install</pre>
             </div>
           </div>
 
+          <div class="step">
+            <div class="step-no">3.5</div>
+            <div class="step-card">
+              <h4>账号体系与数据流隔离 <span class="en">Roles &amp; stream isolation</span><span class="tag-core">必需 Required</span></h4>
+              <div class="do">
+                <p class="zh">系统分三级角色：<code>super_admin</code> 总管理员（跨全部数据流）、<code>group_admin</code> 一级管理员（本流内管理）、<code>operator</code> 二级操作员。以「数据流」为隔离单位，普通账号只能看本流记录、设备、参数与模板；设备令牌绑定到具体数据流，未绑流或已停用一律 401 拒绝接入。</p>
+                <p class="en-txt">Three roles: <code>super_admin</code> (cross-stream), <code>group_admin</code> (admin within one stream), <code>operator</code> (view/act in one stream). Data is isolated by stream; a device token is bound to a stream, and an unbound or disabled token is rejected with 401.</p>
+              </div>
+            </div>
+          </div>
+
         </div>
       </div>
     </div>
@@ -710,6 +721,17 @@ sudo docker compose logs -f backend</pre>
               <div class="do">
                 <p class="zh">具体做：有域名后绑定公网 IP 并配置 HTTPS 证书，让网址更好记、访问更安全。</p>
                 <p class="en-txt">Do: with a domain, bind it to the public IP and set up an HTTPS certificate for a memorable, secure URL.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="step">
+            <div class="step-no">A6</div>
+            <div class="step-card">
+              <h4>容量上限在线配置 <span class="en">Capacity limits</span><span class="tag-opt">可选 Optional</span></h4>
+              <div class="do">
+                <p class="zh">具体做：用总管理员账号进入「安全中心 → 容量上限」，调整开放注册的数据流名额与安全事件条数上限；默认分别为 20 条流、5000 条事件，填 0 表示不限制。达到注册上限后新注册被 403 拒绝；事件超限时自动淘汰最旧记录。配置存在 <code>system_config</code> 表，改完即时生效，无需改代码或重启。</p>
+                <p class="en-txt">Do: as super admin, open Security Center → Capacity limits to tune the registered-stream quota and the security-event row cap. Defaults: 20 streams, 5000 events; 0 means unlimited. Full registration quota returns 403; when the event cap is reached the oldest events are purged. Settings persist in <code>system_config</code> and take effect immediately.</p>
               </div>
             </div>
           </div>

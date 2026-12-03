@@ -11,6 +11,8 @@
 
 import io
 
+from config import Config
+
 
 def test_health(client):
     resp = client.get("/api/health")
@@ -21,19 +23,25 @@ def test_health(client):
 
 def test_login_success_returns_token(client):
     resp = client.post(
-        "/api/auth/login", json={"username": "admin", "password": "admin123"}
+        "/api/auth/login",
+        json={
+            "username": Config.DEFAULT_ADMIN_USER,
+            "password": Config.DEFAULT_ADMIN_PASSWORD,
+        },
     )
     assert resp.status_code == 200
     data = resp.get_json()["data"]
     assert data["token"]
-    assert data["user"]["role"] == "admin"
+    # 种子账号在新体系里是总管理员 super_admin（旧体系为 admin）
+    assert data["user"]["role"] == "super_admin"
     # 响应里不能出现密码相关字段
     assert "password" not in str(data).lower()
 
 
 def test_login_wrong_password_rejected(client):
     resp = client.post(
-        "/api/auth/login", json={"username": "admin", "password": "wrong-password"}
+        "/api/auth/login",
+        json={"username": Config.DEFAULT_ADMIN_USER, "password": "wrong-password"},
     )
     assert resp.status_code in (401, 400)
     assert resp.get_json()["code"] != 0
@@ -101,7 +109,13 @@ def test_upload_script_suffix_rejected(client, device_headers):
     assert resp.status_code == 400
 
 
-def test_upload_with_bad_device_token(client):
+def test_upload_with_bad_device_token(client, app):
+    """伪造 / 未绑定流的设备令牌必须 401 拒绝，且不写任何无主记录。"""
+    from models import SortRecord
+
+    with app.app_context():
+        before = SortRecord.query.count()
+
     resp = client.post(
         "/api/device/report",
         data={"fruit_type": "lemon", "result": "good"},
@@ -109,6 +123,10 @@ def test_upload_with_bad_device_token(client):
         headers={"X-Device-Token": "wrong-token"},
     )
     assert resp.status_code == 401
+
+    with app.app_context():
+        after = SortRecord.query.count()
+    assert before == after, "伪造令牌上报不应产生分拣记录"
 
 
 def test_setting_out_of_range_rejected(client, auth):

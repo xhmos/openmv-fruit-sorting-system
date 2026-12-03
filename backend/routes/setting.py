@@ -5,9 +5,21 @@ from flask import Blueprint, g, jsonify, request
 
 from extensions import db
 from models import SysSetting
-from utils.security import admin_required, device_required, login_required, write_operation_log
+from utils.security import (
+    admin_required,
+    current_device_stream_id,
+    current_stream_id,
+    device_required,
+    login_required,
+    write_operation_log,
+)
 
 setting_bp = Blueprint("setting", __name__)
+
+
+def _current_setting_sid():
+    """网页端参数归属当前数据流；未识别到归属流时返回 None，由调用方拒绝兜底。"""
+    return current_stream_id()
 
 # 只允许改这些键，值域也在这里定，避免任意写库
 SETTING_SPEC = {
@@ -32,7 +44,13 @@ def _to_int(value):
 @setting_bp.get("/list")
 @login_required
 def list_settings():
-    rows = db.session.query(SysSetting).order_by(SysSetting.id.asc()).all()
+    sid = _current_setting_sid()
+    rows = (
+        db.session.query(SysSetting)
+        .filter_by(stream_id=sid)
+        .order_by(SysSetting.id.asc())
+        .all()
+    )
     items = [
         {
             "key": row.key_name,
@@ -69,7 +87,14 @@ def update_settings():
             return jsonify(code=400, msg=f"{key} 取值范围 {low}~{high}"), 400
         checked[key] = value
 
-    current = {row.key_name: _to_int(row.value) for row in db.session.query(SysSetting).all()}
+    sid = _current_setting_sid()
+    if not sid:
+        # 总管理员跨流未选定数据流时，不允许把参数写成无主记录
+        return jsonify(code=400, msg="请先选择要配置的数据流"), 400
+    current = {
+        row.key_name: _to_int(row.value)
+        for row in db.session.query(SysSetting).filter_by(stream_id=sid).all()
+    }
     current.update(checked)
 
     for low_key, high_key in RELATION_PAIRS:
@@ -81,12 +106,15 @@ def update_settings():
             ), 400
 
     for key, value in checked.items():
-        row = db.session.query(SysSetting).filter_by(key_name=key).first()
+        row = db.session.query(SysSetting).filter_by(
+            stream_id=sid, key_name=key
+        ).first()
         if row is None:
             row = SysSetting(
                 key_name=key,
                 value=str(value),
                 remark=SETTING_SPEC[key][2],
+                stream_id=sid,
             )
             db.session.add(row)
         else:
@@ -101,8 +129,11 @@ def update_settings():
 @setting_bp.get("/device")
 @device_required
 def device_settings():
-    """OpenMV 定时拉取：返回扁平的 key -> int 字典。"""
-    rows = db.session.query(SysSetting).all()
+    """OpenMV 定时拉取：返回扁平的 key -> int 字典（按令牌绑定的数据流）。"""
+    sid = current_device_stream_id()
+    if not sid:
+        return jsonify(code=401, msg="设备未绑定数据流"), 401
+    rows = db.session.query(SysSetting).filter_by(stream_id=sid).all()
     result = {}
     for row in rows:
         value = _to_int(row.value)

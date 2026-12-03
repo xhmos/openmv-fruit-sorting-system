@@ -3,6 +3,8 @@ import request from './request'
 // 认证
 export const authApi = {
   login: (data) => request.post('/api/auth/login', data),
+  // 注册一级管理员（同时创建独立数据流），注册即生效
+  register: (data) => request.post('/api/auth/register', data),
   me: () => request.get('/api/auth/me'),
   logout: () => request.post('/api/auth/logout'),
   // 头像：FormData 里字段名必须是 file；不要手动设 Content-Type，让浏览器自己带 boundary
@@ -10,6 +12,16 @@ export const authApi = {
   resetAvatar: () => request.delete('/api/auth/avatar'),
   // 自助改密码：必须带原密码，改完前端要重新登录
   changePassword: (data) => request.post('/api/auth/password', data),
+}
+
+// 数据流（租户）
+export const streamApi = {
+  // 总管理员：列出全部数据流及一级管理员、二级数量
+  // skipStreamScope：这个接口本身就是给“选流”用的，不能被当前选择过滤，
+  // 否则选中的流被停用后连列表都拉不出来
+  list: () => request.get('/api/stream/list', { skipStreamScope: true }),
+  // 当前登录用户所属数据流
+  current: () => request.get('/api/stream/current'),
 }
 
 // 分拣记录
@@ -31,6 +43,9 @@ export const securityApi = {
   checklist: () => request.get('/api/security/checklist'),
   // 清理历史（默认 90 天前）
   purge: (days = 90) => request.delete('/api/security/events', { params: { days } }),
+  // 整站容量上限：开放注册名额、安全事件条数上限（仅总管理员可读改）
+  limits: () => request.get('/api/security/limits'),
+  updateLimits: (data) => request.put('/api/security/limits', data),
   // 操作日志：自己人干了什么（改参数、删记录、重置密码），和上面的攻击事件是两个方向
   operations: (params) => request.get('/api/security/operations', { params }),
 }
@@ -74,6 +89,26 @@ export const systemApi = {
   // 探测未知设备：只测能不能连，不写库
   probe: (devType, target) =>
     request.post('/api/system/probe', { dev_type: devType, target }, { timeout: 30000 }),
+
+  // 机械臂：先取当前登录用户的权限身份（能否扫描/连接）
+  armPermission: () => request.get('/api/system/arm/permission'),
+  // 扫描机械臂/控制板串口（只读枚举，不打开串口），force=true 强制重扫
+  armPorts: (force = false) =>
+    request.get('/api/system/arm/ports', {
+      params: { force: force ? 1 : 0 },
+      timeout: 60000,
+    }),
+}
+
+// 机械臂动作模板（上传文本指令文件、预览步骤、删除/手动下发）
+export const armTemplateApi = {
+  list: () => request.get('/api/arm/templates'),
+  detail: (id) => request.get(`/api/arm/templates/${id}`),
+  // formData: file + name + trigger + note
+  upload: (formData) =>
+    request.post('/api/arm/templates', formData, { timeout: 30000 }),
+  remove: (id) => request.delete(`/api/arm/templates/${id}`),
+  run: (id) => request.post(`/api/arm/templates/${id}/run`, {}, { timeout: 30000 }),
 }
 
 // 摄像头采集服务（后端直连摄像头，画面只在内存里流转，不落盘）

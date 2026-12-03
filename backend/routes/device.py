@@ -8,14 +8,17 @@ from flask import Blueprint, Response, current_app, jsonify, request
 
 from config import Config
 from extensions import db, socketio
-from models import SavedDevice, SortRecord
-from services.camera_service import camera_service
+from models import SavedDevice, SortRecord, SUPER_ADMIN, User
+from services.camera_service import get_camera_service, _trigger_arm
 from services.device_state import build_status, touch
 from utils.security import (
     admin_required,
+    current_device_stream_id,
+    current_stream_id,
     decode_token,
     device_required,
     login_required,
+    resolve_stream_id,
     sanitize_text,
     save_upload_image,
     write_operation_log,
@@ -37,6 +40,43 @@ LIVE_DIR = os.path.join(Config.UPLOAD_FOLDER, "live")
 LIVE_FILE = os.path.join(LIVE_DIR, "latest.jpg")
 VIDEO_DIR = os.path.join(Config.UPLOAD_FOLDER, "videos")
 VIDEO_EXTS = (".mp4", ".avi", ".mov")
+
+
+def _live_file(stream_id):
+    """
+    某条数据流的实时帧落点。
+
+    按流分目录存是关键：原来所有设备都覆盖同一个 uploads/live/latest.jpg，
+    两条流同时推帧时，看板上 A 流的画面会被 B 流的帧顶掉。
+    """
+    if stream_id in (None, "", 0):
+        return LIVE_FILE
+    return os.path.join(LIVE_DIR, f"stream_{int(stream_id)}", "latest.jpg")
+
+
+def _media_stream_id(raw_stream_id):
+    """
+    取流入口的归属解析（/stream、/live 这类浏览器 <img> 直连的地址）。
+
+    一级 / 二级：固定读自己账号所属的流，忽略 URL 上的参数，防越权偷看别流画面。
+    总管理员：必须显式带 ?stream_id=，否则拒绝 —— 多路画面本来就无法同时显示，
+               与其随便挑一张糊弄，不如让他先选。
+    """
+    try:
+        payload = decode_token(request.args.get("token", ""))
+    except Exception:
+        return None, (jsonify(code=401, msg="token 无效或已过期"), 401)
+
+    user = db.session.get(User, payload.get("uid"))
+    if user is not None and user.role != SUPER_ADMIN:
+        return user.stream_id, None
+
+    sid, error = resolve_stream_id(raw_stream_id)
+    if error:
+        return None, error
+    if sid is None:
+        return None, (jsonify(code=400, msg="请先选择要接入的数据流"), 400)
+    return sid, None
 
 
 @device_bp.post("/report")
@@ -69,24 +109,38 @@ def report():
             return jsonify(code=400, msg=path_or_msg), 400
         img_path = path_or_msg
 
+    # 归属设备令牌绑定的数据流；装饰器已保证绑定存在，这里再防御一次
+    stream_id = current_device_stream_id()
+    if not stream_id:
+        return jsonify(code=401, msg="设备未绑定数据流"), 401
+
     record = SortRecord(
         fruit_type=fruit_type,
         result=result,
         confidence=confidence,
         area=area,
         img_path=img_path,
+        stream_id=stream_id,
     )
     db.session.add(record)
     db.session.commit()
 
-    # 记一笔设备心跳：看板靠这个判断板子还在不在
-    touch("report", request.remote_addr or "")
+    # 记一笔设备心跳：看板靠这个判断板子还在不在（按流记，不串台）
+    touch("report", request.remote_addr or "", stream_id)
 
     payload = record.to_dict()
     payload["img_url"] = f"/uploads/{img_path}" if img_path else ""
 
-    # 推给所有在线看板，前端不用刷新
-    socketio.emit("new_record", payload)
+    # 推给本流房间与总管理员，其他数据流的在线看板收不到这条记录
+    from utils.realtime import broadcast_record
+
+    broadcast_record(payload, record.stream_id)
+
+    # 识别结果 -> 选动作组，串口下发给机械臂（模板限定本流；未配串口时为演练模式）
+    try:
+        _trigger_arm(fruit_type, result, stream_id)
+    except Exception as arm_exc:
+        current_app.logger.warning("机械臂触发失败：%s" % arm_exc)
 
     return jsonify(code=0, msg="上报成功", data=payload), 201
 
@@ -94,23 +148,27 @@ def report():
 @device_bp.post("/frame")
 @device_required
 def upload_frame():
-    """OpenMV 持续上传当前画面，覆盖成 latest.jpg，供 MJPEG 取流。"""
+    """OpenMV 持续上传当前画面，覆盖成 <流目录>/latest.jpg，供 MJPEG 取流。"""
     image = request.files.get("image")
     if image is None or not image.filename:
         return jsonify(code=400, msg="未接收到图片"), 400
 
-    ok, path_or_msg = save_upload_image(image, sub_dir="live")
+    ok, path_or_msg = save_upload_image(image, sub_dir="live/_tmp")
     if not ok:
         return jsonify(code=400, msg=path_or_msg), 400
 
-    os.makedirs(LIVE_DIR, exist_ok=True)
+    # 帧归属设备令牌绑定的流：每条流各存一份，互不覆盖
+    stream_id = current_device_stream_id()
+    live_file = _live_file(stream_id)
+    os.makedirs(os.path.dirname(live_file), exist_ok=True)
     src = os.path.join(Config.UPLOAD_FOLDER, path_or_msg)
-    os.replace(src, LIVE_FILE)  # 原子替换，读端不会读到半个文件
+    os.replace(src, live_file)  # 原子替换，读端不会读到半个文件
 
     # 帧上传也算心跳：板子只推画面不出结果时，也能看到它在线
-    touch("frame", request.remote_addr or "")
+    touch("frame", request.remote_addr or "", stream_id)
 
-    socketio.emit("live_frame", {"ts": int(time.time() * 1000)})
+    # 带上流 id，前端才能只对“当前接入流”的帧做出反应
+    socketio.emit("live_frame", {"ts": int(time.time() * 1000), "stream_id": stream_id})
     return jsonify(code=0, msg="ok")
 
 
@@ -118,21 +176,18 @@ def upload_frame():
 def stream():
     """
     MJPEG 实时流。浏览器 <img> 无法带 Authorization 头，
-    所以这里用 ?token=<JWT> 校验身份。
+    所以这里用 ?token=<JWT> 校验身份，并靠 ?stream_id= 指定要接哪条流。
     """
-    token = request.args.get("token", "")
-    if not token:
-        return jsonify(code=401, msg="缺少 token"), 401
-    try:
-        decode_token(token)
-    except Exception:
-        return jsonify(code=401, msg="token 无效或已过期"), 401
+    stream_id, error = _media_stream_id(request.args.get("stream_id"))
+    if error:
+        return error
+    live_file = _live_file(stream_id)
 
     def gen():
         while True:
-            if os.path.exists(LIVE_FILE):
+            if os.path.exists(live_file):
                 try:
-                    with open(LIVE_FILE, "rb") as f:
+                    with open(live_file, "rb") as f:
                         data = f.read()
                     yield (
                         b"--frame\r\n"
@@ -164,19 +219,28 @@ def device_status():
     避免重启后看板显示「从未收到设备数据」。
     """
     db_last_ts = 0.0
-    last = db.session.query(SortRecord).order_by(SortRecord.id.desc()).first()
+    stream_id = current_stream_id()
+    query = db.session.query(SortRecord)
+    if stream_id is not None:
+        # 指定了流就只看这条流：总管理员切到 A 流时，不能被 B 流的记录“续命”成在线
+        query = query.filter(SortRecord.stream_id == stream_id)
+    last = query.order_by(SortRecord.id.desc()).first()
     if last is not None and last.create_time is not None:
         db_last_ts = last.create_time.timestamp()
 
-    data = build_status(Config.DEVICE_OFFLINE_SECONDS, db_last_ts)
+    data = build_status(Config.DEVICE_OFFLINE_SECONDS, db_last_ts, stream_id=stream_id)
     return jsonify(code=0, msg="ok", data=data)
 
 
 @device_bp.get("/latest")
 @login_required
 def latest():
-    """最新一条分拣记录，页面打开时先渲染一次。"""
-    record = db.session.query(SortRecord).order_by(SortRecord.id.desc()).first()
+    """最新一条分拣记录，页面打开时先渲染一次（按当前接入流取）。"""
+    stream_id = current_stream_id()
+    query = db.session.query(SortRecord)
+    if stream_id is not None:
+        query = query.filter(SortRecord.stream_id == stream_id)
+    record = query.order_by(SortRecord.id.desc()).first()
     if record is None:
         return jsonify(code=0, msg="ok", data=None)
     data = record.to_dict()
@@ -195,18 +259,15 @@ def live():
         /stream —— 读设备端（OpenMV 板 / pc_camera_device.py）上传的 latest.jpg
         /live   —— 读后端自己抓的帧，全程只在内存里，不会写任何文件
     """
-    token = request.args.get("token", "")
-    if not token:
-        return jsonify(code=401, msg="缺少 token"), 401
-    try:
-        decode_token(token)
-    except Exception:
-        return jsonify(code=401, msg="token 无效或已过期"), 401
+    stream_id, error = _media_stream_id(request.args.get("stream_id"))
+    if error:
+        return error
+    service = get_camera_service(stream_id)
 
     def gen():
         last_ts = 0.0
         while True:
-            data, ts = camera_service.latest_jpeg()
+            data, ts = service.latest_jpeg()
             if data and ts != last_ts:
                 last_ts = ts
                 yield (
@@ -229,8 +290,8 @@ def live():
 @device_bp.get("/camera/status")
 @login_required
 def camera_status():
-    """采集服务状态：有没有在跑、三个开关、命中/截图/录像计数。"""
-    return jsonify(code=0, msg="ok", data=camera_service.status())
+    """采集服务状态：按当前接入流返回，各流的采集互不干扰。"""
+    return jsonify(code=0, msg="ok", data=get_camera_service(current_stream_id()).status())
 
 
 @device_bp.post("/camera/start")
@@ -256,7 +317,13 @@ def camera_start():
     except (TypeError, ValueError):
         return jsonify(code=400, msg="fps / min_area / cooldown / min_confidence 必须是数字"), 400
 
-    ok, msg = camera_service.start(
+    # 采集记录要归属启动人所属数据流；总管理员未选定流时拒绝启动，不落匿名记录
+    sid = current_stream_id()
+    if not sid:
+        return jsonify(code=400, msg="请先选择要采集的数据流"), 400
+
+    service = get_camera_service(sid)
+    ok, msg = service.start(
         current_app._get_current_object(),
         source=source,
         fps=fps,
@@ -266,22 +333,27 @@ def camera_start():
         min_area=min_area,
         cooldown=cooldown,
         min_confidence=min_confidence,
+        stream_id=sid,
     )
 
     write_operation_log("启动摄像头采集", target=source, detail="fps=%d" % fps)
     db.session.commit()
 
-    return jsonify(code=0 if ok else 500, msg=msg, data=camera_service.status())
+    return jsonify(code=0 if ok else 500, msg=msg, data=service.status())
 
 
 @device_bp.post("/camera/stop")
 @admin_required
 def camera_stop():
-    """停止采集，释放摄像头。"""
-    ok, msg = camera_service.stop()
-    write_operation_log("停止摄像头采集", target="camera", detail="")
+    """停止采集，释放摄像头（只停当前接入流的采集，不影响别的流）。"""
+    sid = current_stream_id()
+    if not sid:
+        return jsonify(code=400, msg="请先选择要操作的数据流"), 400
+    service = get_camera_service(sid)
+    ok, msg = service.stop()
+    write_operation_log("停止摄像头采集", target="camera", detail="stream=%s" % sid)
     db.session.commit()
-    return jsonify(code=0, msg=msg, data=camera_service.status())
+    return jsonify(code=0, msg=msg, data=service.status())
 
 
 @device_bp.patch("/camera/config")
@@ -316,7 +388,11 @@ def camera_config():
         except (TypeError, ValueError):
             return jsonify(code=400, msg="min_confidence 必须是数字"), 400
 
-    return jsonify(code=0, msg="ok", data=camera_service.update_switches(**kwargs))
+    sid = current_stream_id()
+    if not sid:
+        return jsonify(code=400, msg="请先选择要操作的数据流"), 400
+    service = get_camera_service(sid)
+    return jsonify(code=0, msg="ok", data=service.update_switches(**kwargs))
 
 
 # ---------------------------------------------------------------- 录像文件

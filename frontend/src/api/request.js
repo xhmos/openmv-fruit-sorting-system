@@ -7,11 +7,35 @@ const request = axios.create({
   timeout: 15000,
 })
 
-// 请求拦截：统一带上 JWT
+// 总管理员是否已经在界面上选定了“只接某一条流”。
+// 这里直接读 localStorage，避免 request.js 反过来依赖 Pinia（store 内部又调 api，容易成环）。
+function currentStreamScope() {
+  try {
+    const user = JSON.parse(localStorage.getItem('userInfo') || 'null')
+    if (!user || user.role !== 'super_admin') return null
+    // 一级 / 二级永远只认账号所属流，由后端保证，不需要前端传
+    const raw = localStorage.getItem('activeStreamId')
+    const sid = Number(raw)
+    return raw && Number.isInteger(sid) && sid > 0 ? sid : null
+  } catch (e) {
+    return null
+  }
+}
+
+// 请求拦截：统一带上 JWT，以及总管理员选定的数据流
 request.interceptors.request.use((config) => {
   const token = localStorage.getItem('token')
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
+  }
+
+  // skipStreamScope：数据流列表这类“选择器自己要用”的接口不能被当前选择限制，
+  // 否则选中的流一旦被停用，列表都拉不出来，人就卡死在错误页里。
+  if (!config.skipStreamScope) {
+    const sid = currentStreamScope()
+    if (sid) {
+      config.params = { ...(config.params || {}), stream_id: sid }
+    }
   }
   return config
 })
@@ -58,6 +82,15 @@ request.interceptors.response.use(
       }
     } else if (status === 403) {
       ElMessage.error(msg || '没有权限执行该操作')
+    } else if (status === 404 && /数据流不存在|数据流已停用/.test(msg)) {
+      // 选中的流被停用 / 删除：清掉本地选择并通知界面切回总览，
+      // 否则之后每个请求都 404，整站看起来像坏了
+      localStorage.removeItem('activeStreamId')
+      localStorage.removeItem('activeStreamName')
+      window.dispatchEvent(
+        new CustomEvent('app:stream-changed', { detail: { streamId: null, invalid: true } })
+      )
+      ElMessage.warning(msg)
     } else if (status === 429) {
       ElMessage.error(msg || '操作过于频繁，请稍后再试')
     } else if (status === 400) {

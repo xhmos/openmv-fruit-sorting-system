@@ -4,7 +4,6 @@
 import html
 import os
 import re
-import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -14,7 +13,12 @@ from flask import g, jsonify, request
 
 from config import Config
 from extensions import db
-from models import User
+from models import (
+    GROUP_ADMIN,
+    OPERATOR,
+    SUPER_ADMIN,
+    User,
+)
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 
@@ -73,11 +77,151 @@ def _authenticate():
     user = db.session.get(User, payload.get("uid"))
     if user is None or not user.is_active:
         return None, (jsonify(code=401, msg="账号不存在或已被禁用"), 401)
+
+    # 总管理员选了某个数据流时，先确认这条流真实存在且未停用。
+    # 不在这里拦，后面所有按流过滤的查询都会静默退回“全量”，
+    # 界面上仍显示着流名，看到的数据却不是那条流——这种串台比报错难查得多。
+    if user.role == SUPER_ADMIN:
+        sid = _explicit_stream_id()
+        if sid is not None:
+            from models import Stream
+
+            stream = db.session.get(Stream, sid)
+            if stream is None or not stream.is_active:
+                return None, (jsonify(code=404, msg="数据流不存在或已停用"), 404)
+
     return user, None
 
 
+# ---------------------------------------------------------------- 归属与角色判定
+def current_user():
+    """取当前请求登录的用户（未登录为 None）。"""
+    return getattr(g, "current_user", None)
+
+
+def is_super_admin(user=None) -> bool:
+    """是否总管理员（跨全部数据流）。"""
+    user = user or current_user()
+    return bool(user and user.role == SUPER_ADMIN)
+
+
+def _explicit_stream_id():
+    """
+    总管理员显式选择要接入的数据流 id。
+
+    为什么需要：总管理员本身跨全部流，但实时画面、采集服务、设备在线状态
+    在物理上只能同时跟一路走；不让他选，A 流的画面和 B 流的帧就会互相覆盖。
+    因此允许他通过 ?stream_id= 或 JSON 体里的 stream_id 指定“现在只接这一条”。
+
+    一级 / 二级不读这个值，永远只认自己账号所属的流，不存在越权指定。
+    解析结果缓存到 g，同一次请求内多个函数调用不会重复解析。
+    """
+    if hasattr(g, "_explicit_stream_id"):
+        return g._explicit_stream_id
+
+    raw = request.args.get("stream_id")
+    if raw is None:
+        body = request.get_json(silent=True)
+        if isinstance(body, dict):
+            raw = body.get("stream_id")
+
+    sid = None
+    if raw not in (None, "", "0", 0, "all"):
+        try:
+            sid = int(raw)
+        except (TypeError, ValueError):
+            sid = None
+
+    g._explicit_stream_id = sid
+    return sid
+
+
+def resolve_stream_id(raw=None):
+    """
+    不开登录装饰器的入口（浏览器 <img> 拉 MJPEG 这类）手动解析数据流。
+
+    返回 (stream_id, None) 表示解析通过；返回 (None, (响应, 状态码)) 表示非法。
+    raw 为空表示“没有指定”，由调用方决定是全量还是拒绝。
+    """
+    if raw in (None, "", "0", 0):
+        return None, None
+
+    try:
+        sid = int(raw)
+    except (TypeError, ValueError):
+        return None, (jsonify(code=400, msg="stream_id 必须是整数"), 400)
+
+    from models import Stream
+
+    stream = db.session.get(Stream, sid)
+    if stream is None or not stream.is_active:
+        return None, (jsonify(code=404, msg="数据流不存在或已停用"), 404)
+    return sid, None
+
+
+def current_stream_id():
+    """
+    当前请求应归属的数据流 id。
+
+    一级 / 二级返回其所属流 id，查询和写入都限制在本流内；
+    总管理员默认返回 None（查询不加流过滤，可看全部），
+    但在界面上选了“当前接入流”之后返回该流 id ——
+    这样看板、记录、参数、设备都跟着一起收敛到一条流，避免数据串台。
+    """
+    user = current_user()
+    if user is None:
+        return None
+    if user.role == SUPER_ADMIN:
+        return _explicit_stream_id()
+    return user.stream_id
+
+
+def apply_stream_scope(stmt, model):
+    """把列表 / 统计查询按当前用户所属数据流过滤；总管理员不过滤。"""
+    sid = current_stream_id()
+    if sid is not None:
+        stmt = stmt.where(model.stream_id == sid)
+    return stmt
+
+
+def ensure_same_stream(obj):
+    """
+    写操作前校验对象归属：非总管理员只能操作本流的数据。
+
+    返回 (对象, None) 校验通过；返回 (None, (响应, 状态码)) 越权或不存在。
+    """
+    user = current_user()
+    if (
+        user is not None
+        and user.role != SUPER_ADMIN
+        and obj is not None
+        and getattr(obj, "stream_id", None) != user.stream_id
+    ):
+        return None, (jsonify(code=404, msg="数据不存在或不属于当前数据流"), 404)
+    return obj, None
+
+
+def _require_roles(*roles):
+    """按角色集合校验登录权限的内部工厂。"""
+
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            user, error = _authenticate()
+            if error:
+                return error
+            if user.role not in roles:
+                return jsonify(code=403, msg="无权限，仅管理员可操作"), 403
+            g.current_user = user
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
 def login_required(fn):
-    """任意已登录用户（admin / operator）可访问。"""
+    """任意已登录用户（总管理员 / 一级 / 二级）可访问。"""
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -90,20 +234,23 @@ def login_required(fn):
     return wrapper
 
 
-def admin_required(fn):
-    """仅管理员可访问：后端二次校验，前端隐藏按钮不能当权限。"""
+def stream_admin_required(fn):
+    """
+    流内管理员及以上：总管理员 + 一级管理员。
 
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        user, error = _authenticate()
-        if error:
-            return error
-        if user.role != "admin":
-            return jsonify(code=403, msg="无权限，仅管理员可操作"), 403
-        g.current_user = user
-        return fn(*args, **kwargs)
+    对应原来的 admin_required：在本流内，一级管理员等同于管理员，
+    可以管理本流的设备、模板、记录、参数和二级账号。
+    """
+    return _require_roles(SUPER_ADMIN, GROUP_ADMIN)(fn)
 
-    return wrapper
+
+def super_admin_required(fn):
+    """仅总管理员：安全中心、全量用户/数据流管理、清理事件等跨流操作。"""
+    return _require_roles(SUPER_ADMIN)(fn)
+
+
+# 兼容旧调用名：历史路由里 import 的 admin_required 即流内管理员权限
+admin_required = stream_admin_required
 
 
 # ---------------------------------------------------------------- 上传校验
@@ -155,22 +302,40 @@ def save_upload_image(file_storage, sub_dir="records"):
     return True, f"{sub_dir}/{safe_name}"
 
 # ---------------------------------------------------------------- 设备鉴权
+def current_device_stream_id():
+    """设备令牌绑定的数据流 id；非设备接入或未绑定时返回 None。"""
+    return getattr(g, "device_stream_id", None)
+
+
 def device_required(fn):
-    """OpenMV 用固定设备令牌接入，不参与用户登录体系。"""
+    """OpenMV 用绑定到数据流的设备令牌接入，不参与用户登录体系。
+
+    令牌必须在 device_token 表中存在且启用，并绑定了数据流；
+    未绑定流 / 停用 / 伪造的令牌一律 401 拒绝，不再匿名落默认流。
+    """
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
+        from models import DeviceToken
+
         token = request.headers.get("X-Device-Token", "")
-        if not token or not secrets.compare_digest(token, Config.DEVICE_TOKEN):
+        binding = (
+            DeviceToken.query.filter_by(token=token, is_active=True).first()
+            if token
+            else None
+        )
+        if binding is None or not binding.stream_id:
             # 令牌不对要么是设备没配好，要么是有人在伪造上报，记下来供安全中心统计
             from utils.security_guard import record_event
 
             record_event(
                 "bad_device_token",
-                detail="X-Device-Token 校验失败" if token else "缺少 X-Device-Token",
+                detail="X-Device-Token 校验失败或未绑定数据流" if token else "缺少 X-Device-Token",
                 status_code=401,
             )
-            return jsonify(code=401, msg="设备令牌无效"), 401
+            return jsonify(code=401, msg="设备令牌无效或未绑定数据流"), 401
+        # 把令牌绑定的数据流挂到本次请求上下文，供上报记录 / 拉参数归属使用
+        g.device_stream_id = binding.stream_id
         return fn(*args, **kwargs)
 
     return wrapper
@@ -187,6 +352,7 @@ def write_operation_log(action, target="", detail=""):
     user = getattr(g, "current_user", None)
     log = OperationLog(
         user_id=user.id if user else None,
+        stream_id=user.stream_id if user else None,
         username=user.username if user else "system",
         action=str(action)[:100],
         target=str(target)[:100],

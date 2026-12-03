@@ -9,8 +9,8 @@ import 'realtime_service.dart';
 
 /// 全局状态：服务器地址、登录令牌、当前用户、实时通道
 class AppState extends ChangeNotifier {
-  /// 首次打开预填的地址：后端跑在保存这个工程的那台电脑上（WLAN 网段）
-  static const defaultBaseUrl = 'http://10.153.180.220:5000';
+  /// 首次打开预填的地址：公网后端入口（腾讯云轻量服务器 4173 端口）
+  static const defaultBaseUrl = 'http://1.15.240.71:4173';
 
   static const _keyBaseUrl = 'app.base_url';
   static const _keyToken = 'app.token';

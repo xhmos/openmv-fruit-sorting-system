@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from config import Config
 from extensions import db
 from models import SecurityEvent, SortRecord
+from utils.system_config import KEY_EVENT_LIMIT, get_int
 
 logger = logging.getLogger(__name__)
 
@@ -158,21 +159,47 @@ def cleanup_old_videos(retention_days=None, max_files=None):
     return {"scanned": len(items), "deleted": removed}
 
 
-def cleanup_security_events(retention_days=None):
+def cleanup_security_events(retention_days=None, max_rows=None):
     """
     删除过期的安全事件。攻击记录属于「侦察情报」，留太久反而占空间、
     也没必要一直保留别人的扫描指纹，默认 90 天。
+
+    两个维度控制总量（和图片清理一致）：
+      1. 保留天数：超过 N 天的事件删除；
+      2. 条数上限：即使都在保留期内，超出上限也从最旧的开始淘汰。
     """
     days = Config.SECURITY_EVENT_KEEP_DAYS if retention_days is None else retention_days
-    if days <= 0:
-        return 0
-    deadline = datetime.now() - timedelta(days=days)
+    # 条数上限：优先取总管理员在后台配置的值，未配置回退 Config 默认值
+    configured_limit = get_int(KEY_EVENT_LIMIT)
+    limit = configured_limit if max_rows is None else max_rows
     try:
-        deleted = (
-            db.session.query(SecurityEvent)
-            .filter(SecurityEvent.last_time < deadline)
-            .delete(synchronize_session=False)
-        )
+        deleted = 0
+        # 1) 按保留天数清理
+        if days > 0:
+            deadline = datetime.now() - timedelta(days=days)
+            deleted += (
+                db.session.query(SecurityEvent)
+                .filter(SecurityEvent.last_time < deadline)
+                .delete(synchronize_session=False)
+            )
+        # 2) 条数超限：按最后命中时间从旧到新，删掉超出上限的最旧部分
+        if limit > 0:
+            total = db.session.query(SecurityEvent).count()
+            if total > limit:
+                overflow = total - limit
+                old_ids = [
+                    row[0]
+                    for row in db.session.query(SecurityEvent.id)
+                    .order_by(SecurityEvent.last_time.asc())
+                    .limit(overflow)
+                    .all()
+                ]
+                if old_ids:
+                    deleted += (
+                        db.session.query(SecurityEvent)
+                        .filter(SecurityEvent.id.in_(old_ids))
+                        .delete(synchronize_session=False)
+                    )
         db.session.commit()
     except Exception:
         db.session.rollback()
@@ -180,7 +207,9 @@ def cleanup_security_events(retention_days=None):
         return 0
 
     if deleted:
-        logger.info("安全事件清理完成：删除 %d 条（保留 %d 天）", deleted, days)
+        logger.info(
+            "安全事件清理完成：删除 %d 条（保留 %d 天 / 上限 %d 条）", deleted, days, limit
+        )
     return deleted
 
 

@@ -1,0 +1,29 @@
+name: fruit_desktop_client
+description: "果实分拣系统桌面设备客户端：连接本地摄像头/串口设备，采集识别结果并上传到后端网页看板。"
+publish_to: 'none' # 私有工程，不发布到 pub.dev
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # 后端接口请求（健康检查、拉取最新帧）
+  http: ^1.2.2
+  # 本地持久化服务器地址、令牌、摄像头/串口等配置
+  shared_preferences: ^2.3.2
+  # 摄像头：固定 640x480 RGB888 单帧，供本地 HSV 识别（Windows/Linux/macOS）
+  flutter_lite_camera: ^0.0.2
+  # 机械臂/主控串口：纯 Win32 FFI，仅 Windows，组帧后下行给控制板
+  serial_port_win32: ^3.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

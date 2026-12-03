@@ -34,8 +34,9 @@ import cv2
 import numpy as np
 
 from config import Config
-from extensions import db, socketio
+from extensions import db
 from models import SortRecord
+from services.arm_controller import ArmController
 
 # HSV 预设与 pc_camera_device.py 保持一致（演示用经验值，实拍要按光照调）
 FRUITS = {
@@ -49,6 +50,66 @@ FRUITS = {
 VIDEO_DIR_NAME = "videos"
 
 _VIDEO_SUPPORT = {"checked": False, "ok": False}
+
+# 机械臂控制器全局单例：采集线程命中果实后，按结果下发动作组指令
+_arm = None
+
+
+def _get_arm():
+    """懒加载机械臂控制器；串口未配置时自动进入演练模式，不影响识别。"""
+    global _arm
+    if _arm is None:
+        _arm = ArmController(
+            port=Config.ARM_PORT,
+            baud=Config.ARM_BAUD,
+            cooldown_ms=Config.ARM_COOLDOWN_MS,
+            dry_run=Config.ARM_DRY_RUN,
+        )
+        _arm.open()
+    return _arm
+
+
+def _match_template(fruit_type, result, stream_id=None):
+    """
+    按触发条件匹配已上传的动作模板。优先级：品种 > 合格/不合格 > 通用(空)。
+    只在归属数据流范围内匹配模板，不跨流套用别的流的动作组。
+    返回模板步骤列表（[{cmd, delay}]），没匹配到返回 None。
+    """
+    import json
+    from models import ArmTemplate
+
+    query = ArmTemplate.query
+    if stream_id:
+        query = query.filter_by(stream_id=stream_id)
+    else:
+        # 归属流未知时不允许捞到任何模板，避免串流动作
+        query = query.filter(False)
+    candidates = query.all()
+    # 第一轮：品种精确匹配；第二轮：good/bad 匹配；第三轮：通用模板
+    for key in (fruit_type, result, ""):
+        if not key:
+            continue
+        for tpl in candidates:
+            if (tpl.trigger or "").lower() == key.lower():
+                try:
+                    return json.loads(tpl.steps or "[]")
+                except Exception:
+                    return None
+    return None
+
+
+def _trigger_arm(fruit_type, result, stream_id=None):
+    """
+    统一触发入口：先套匹配到的动作模板步骤，没有模板再走默认动作组。
+    采集线程和设备上报接口都调这里，保证两边行为一致。
+    stream_id 用于限定模板匹配范围，避免跨流套用动作组。
+    """
+    arm = _get_arm()
+    steps = _match_template(fruit_type, result, stream_id)
+    if steps:
+        arm.run_steps(steps)
+        return
+    arm.trigger(fruit_type, result)
 
 
 def detect_fruit(frame, min_area):
@@ -169,6 +230,7 @@ class CameraService:
         self._thread = None
         self._stop = threading.Event()
         self._app = None
+        self._stream_id = None
         self._latest_jpeg = b""
         self._latest_ts = 0.0
         self._status = {
@@ -180,6 +242,7 @@ class CameraService:
             "width": 0,
             "height": 0,
             "started_at": "",
+            "stream_id": None,
             "detect": True,
             "snapshot": True,
             "record": False,
@@ -209,13 +272,17 @@ class CameraService:
             return self._latest_jpeg, self._latest_ts
 
     def start(self, app, source="0", fps=8, detect=True, snapshot=True, record=False,
-              min_area=300, cooldown=3.0, min_confidence=0.65, width=640):
-        """启动采集。已在运行则先停再起。返回 (成功?, 说明)。"""
+              min_area=300, cooldown=3.0, min_confidence=0.65, width=640, stream_id=None):
+        """启动采集。已在运行则先停再起。返回 (成功?, 说明)。
+
+        stream_id：启动采集的登录用户所属数据流；命中记录与动作模板都归属该流。
+        """
         with self._lock:
             if self._status["running"]:
                 self._do_stop()
 
         self._app = app
+        self._stream_id = stream_id
         self._stop.clear()
         self._latest_jpeg = b""
         self._latest_ts = 0.0
@@ -230,6 +297,7 @@ class CameraService:
                 "width": 0,
                 "height": 0,
                 "started_at": "",
+                "stream_id": stream_id,
                 "detect": bool(detect),
                 "snapshot": bool(snapshot),
                 "record": bool(record),
@@ -442,22 +510,39 @@ class CameraService:
         return abs_path, "records/" + name
 
     def _write_record(self, fruit, area, conf, img_rel):
-        """写一条分拣记录并推给看板。后台线程要自己带 app 上下文。"""
+        """写一条分拣记录并推给看板。后台线程要自己带 app 上下文。
+
+        记录归属启动采集时登记的数据流；归属流未知时不写库、不推看板，
+        不产生无主匿名记录。
+        """
         try:
             with self._app.app_context():
+                stream_id = self._stream_id
+                if not stream_id:
+                    with self._lock:
+                        self._status["error"] = "采集未绑定数据流，本次命中未写库"
+                    return
+
                 rec = SortRecord(
                     fruit_type=fruit,
                     result="good" if conf >= 0.6 else "bad",
                     confidence=float(conf),
                     area=int(area),
                     img_path=img_rel,
+                    stream_id=stream_id,
                 )
                 db.session.add(rec)
                 db.session.commit()
 
                 payload = rec.to_dict()
                 payload["img_url"] = "/uploads/" + img_rel
-                socketio.emit("new_record", payload)
+                # 按流房间推送，不跨流广播
+                from utils.realtime import broadcast_record
+
+                broadcast_record(payload, rec.stream_id)
+
+                # 识别结果已定：优先套本流动作模板，否则走默认动作组，串口下发
+                _trigger_arm(fruit, rec.result, rec.stream_id)
         except Exception as e:
             with self._lock:
                 self._status["error"] = "写记录失败：%s" % str(e)[:100]
@@ -497,3 +582,26 @@ class CameraService:
 
 
 camera_service = CameraService()
+
+# 按数据流各开一个实例：总管理员切到哪个流，看到的就是哪个流的采集状态。
+# 原来全局只有一个实例，A 流启动采集后 B 流再点启动会直接把它顶掉，
+# 两边的画面和命中记录就串在一起了。
+_services = {}
+
+
+def get_camera_service(stream_id=None):
+    """
+    取某个数据流的采集实例。
+
+    stream_id 为空（总管理员未选流）时返回全局默认实例，接口层会再拒绝
+    「没选流就启动采集」的请求，避免记录落进无主的流。
+    """
+    if stream_id in (None, "", 0):
+        return camera_service
+    key = int(stream_id)
+    service = _services.get(key)
+    if service is None:
+        service = CameraService()
+        _services[key] = service
+    return service
+

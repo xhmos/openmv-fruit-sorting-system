@@ -12,6 +12,15 @@
             <el-tag :type="store.isAdmin ? 'primary' : 'info'" effect="light" size="small">
               {{ store.roleText }}
             </el-tag>
+            <el-tag
+              v-if="!store.isSuperAdmin && info.stream_name"
+              type="success"
+              effect="light"
+              size="small"
+              class="stream-tag"
+            >
+              {{ info.stream_name }}
+            </el-tag>
 
             <div class="avatar-actions">
               <input
@@ -106,7 +115,7 @@
               <el-divider content-position="left">遇到 401 / 403 怎么判断</el-divider>
               <ul class="guide-list">
                 <li><strong>401</strong>：没登录、凭证过期或账号被禁用 —— 重新登录。</li>
-                <li><strong>403</strong>：登录着但不是管理员，却在调管理员接口 —— 换 admin 账号。</li>
+                <li><strong>403</strong>：登录着但角色不够（如二级操作员在调管理员接口、一级在访问其他数据流）—— 换对应权限账号。</li>
                 <li><strong>429</strong>：请求太频繁（全局 200 次/分钟，登录更严）—— 等一分钟再试。</li>
               </ul>
             </el-tab-pane>
@@ -222,6 +231,7 @@ const info = reactive({
   id: null,
   username: '',
   role: '',
+  stream_name: '',
   is_active: true,
   create_time: '',
   avatar: '',
@@ -288,9 +298,9 @@ const guides = [
     key: 'login',
     title: '一、登录与账号',
     items: [
-      '管理员账号 admin / admin123；操作员账号 operator1 / op123456。',
-      '注意区分：admin123 是系统登录密码，Aa123456.（末尾有点）是 MySQL 数据库密码，别混用。',
-      '登录页已预填 admin，直接点「登录」即可；登录成功会跳回你原本想访问的页面。',
+      '系统分三级：总管理员（跨全部数据流）、一级管理员（数据流内管理员）、二级操作员（普通查看）。',
+      '注意区分：系统登录密码与 Aa123456.（末尾有点）的 MySQL 数据库密码不是一回事，别混用。',
+      '登录页可点「注册一级管理员」自助开通一条独立数据流，注册成功即进入自己的数据流；二级账号由本流一级管理员创建。',
       '连续输错密码会触发限流，第 3 次左右提示「请求过于频繁」，等一分钟再试。',
       '头像在这个页面的左侧账号卡里传：点「上传头像」选 jpg / png（2MB 以内）；「更换头像」会自动删掉旧图，「移除」回到首字母占位。',
     ],
@@ -355,12 +365,13 @@ const guides = [
   },
   {
     key: 'user',
-    title: '六、用户管理（仅管理员）',
+    title: '六、用户管理（总管理员 / 一级管理员）',
     items: [
-      '新增账号：用户名只能 3~20 位字母、数字或下划线，角色选 admin / operator。',
+      '总管理员：查看全部数据流与账号，可新增一级管理员 / 操作员并指定归属数据流，可改角色、启停、重置密码、删除。',
+      '一级管理员：只能管理本流的二级操作员，最多 4 个；不能调整角色，也看不到其他数据流的账号。',
+      '新增账号：用户名只能 3~20 位字母、数字或下划线；一级新建的账号固定为二级操作员。',
       '禁用账号：开关一关，该账号立刻无法登录，已登录的会话下次请求也会被拒。',
-      '重置密码、改角色、删除账号都在列表右侧操作列里；开关失败会自动回滚，不会出现界面和库里不一致。',
-      '操作员看不到这个菜单，直接改地址访问也会被路由守卫弹回看板，后端接口同样返回 403。',
+      '二级操作员看不到这个菜单，直接改地址访问也会被路由守卫弹回看板，后端接口同样返回 403。',
     ],
   },
   {
@@ -379,15 +390,21 @@ const guides = [
 
 const roleRows = [
   {
-    name: '管理员',
-    who: 'admin',
-    can: '全部功能：看板、记录查询与删除、导出报表、修改识别参数、用户增删改',
+    name: '总管理员',
+    who: 'super_admin',
+    can: '查看全部数据流的数据与账号，跨流管理，可进入安全中心与操作日志',
     cannot: '—',
   },
   {
+    name: '一级管理员',
+    who: 'group_admin',
+    can: '本流内全部功能：记录查询与删除、导出报表、修改参数、管理本流最多 4 个二级账号',
+    cannot: '看不到安全中心，不能跨流，不能调整角色层级',
+  },
+  {
     name: '操作员',
-    who: 'operator1',
-    can: '看实时画面、看统计与历史记录、查看参数',
+    who: 'operator',
+    can: '看实时画面、看统计与历史记录、查看本流参数',
     cannot: '不能管理账号、不能删记录、不能改参数、不能导出报表',
   },
 ]

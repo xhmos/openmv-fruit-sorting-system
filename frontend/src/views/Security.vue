@@ -133,6 +133,47 @@
       </el-card>
     </div>
 
+    <!-- ---------- 容量上限（仅总管理员） ---------- -->
+    <el-card v-if="userStore.isSuperAdmin" shadow="never" class="card">
+      <template #header>
+        <div class="panel-head">
+          <span class="panel-title">容量上限</span>
+          <span class="panel-sub">防止注册刷量、攻击记录写爆数据库；0 表示不限制</span>
+        </div>
+      </template>
+      <div class="limit-form">
+        <div class="limit-item">
+          <div class="limit-label">开放注册数据流名额</div>
+          <el-input-number
+            v-model="limits.max_register_streams"
+            :min="0"
+            :max="1000"
+            size="small"
+          />
+          <div class="limit-hint">
+            默认 {{ limits.defaults.max_register_streams }}；达到上限后新注册将被拒绝
+          </div>
+        </div>
+        <div class="limit-item">
+          <div class="limit-label">安全事件条数上限</div>
+          <el-input-number
+            v-model="limits.security_event_max_rows"
+            :min="0"
+            :max="100000"
+            size="small"
+          />
+          <div class="limit-hint">
+            默认 {{ limits.defaults.security_event_max_rows }}；超出后自动淘汰最旧记录
+          </div>
+        </div>
+        <div class="limit-actions">
+          <el-button size="small" type="primary" :loading="savingLimits" @click="saveLimits">
+            保存上限
+          </el-button>
+        </div>
+      </div>
+    </el-card>
+
     <!-- ---------- 明细 ---------- -->
     <el-card shadow="never" class="card">
       <div class="toolbar">
@@ -225,6 +266,9 @@ import { LineChart, PieChart } from 'echarts/charts'
 import { TooltipComponent, LegendComponent, GridComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { securityApi } from '../api'
+import { useUserStore } from '../store/user'
+
+const userStore = useUserStore()
 
 echarts.use([LineChart, PieChart, TooltipComponent, LegendComponent, GridComponent, CanvasRenderer])
 
@@ -241,6 +285,14 @@ const overview = reactive({
 })
 
 const checklist = reactive({ items: [], failed: 0, unknown: 0 })
+
+// 容量上限（仅总管理员可读改）
+const limits = reactive({
+  max_register_streams: 0,
+  security_event_max_rows: 0,
+  defaults: { max_register_streams: 0, security_event_max_rows: 0 },
+})
+const savingLimits = ref(false)
 
 const rows = ref([])
 const total = ref(0)
@@ -325,11 +377,42 @@ async function loadChecklist() {
   }
 }
 
+async function loadLimits() {
+  // 非超管拿不到该接口，卡片本身也只对超管展示，这里静默跳过
+  if (!userStore.isSuperAdmin) return
+  try {
+    const res = await securityApi.limits()
+    const data = res.data || {}
+    limits.max_register_streams = data.max_register_streams ?? 0
+    limits.security_event_max_rows = data.security_event_max_rows ?? 0
+    limits.defaults = data.defaults || limits.defaults
+  } catch (e) {
+    // 拦截器已提示
+  }
+}
+
+async function saveLimits() {
+  savingLimits.value = true
+  try {
+    const res = await securityApi.updateLimits({
+      max_register_streams: Number(limits.max_register_streams) || 0,
+      security_event_max_rows: Number(limits.security_event_max_rows) || 0,
+    })
+    ElMessage.success(res.msg || '上限已保存')
+    await loadLimits()
+  } catch (e) {
+    // 拦截器已提示
+  } finally {
+    savingLimits.value = false
+  }
+}
+
 function reload() {
   page.value = 1
   loadOverview()
   loadEvents()
   loadChecklist()
+  loadLimits()
 }
 
 function search() {
@@ -597,6 +680,35 @@ onBeforeUnmount(() => {
   max-height: 292px;
   overflow-y: auto;
   padding-right: 4px;
+}
+
+.limit-form {
+  display: flex;
+  align-items: flex-start;
+  gap: 28px;
+  flex-wrap: wrap;
+}
+
+.limit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.limit-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--app-text, #1f2937);
+}
+
+.limit-hint {
+  font-size: 12px;
+  color: var(--app-text-sub, #7a8699);
+}
+
+.limit-actions {
+  margin-left: auto;
+  align-self: flex-end;
 }
 
 .check-item {

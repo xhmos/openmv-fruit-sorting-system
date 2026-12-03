@@ -6,6 +6,15 @@
           <div class="panel-head">
             <span class="panel-title">实时分拣画面</span>
             <div class="panel-head-right">
+              <el-tag
+                v-if="store.isSuperAdmin"
+                :type="store.activeStreamId ? 'success' : 'warning'"
+                size="small"
+                effect="plain"
+                class="stream-tag"
+              >
+                {{ streamTagText }}
+              </el-tag>
               <el-radio-group v-model="camMode" size="small" @change="onModeChange">
                 <el-radio-button value="camera">摄像头直连</el-radio-button>
                 <el-radio-button value="device">设备上报</el-radio-button>
@@ -38,10 +47,12 @@
           />
           <div v-else class="video-placeholder">
             <el-icon class="ph-icon"><VideoCamera /></el-icon>
-            <p v-if="imageError">画面加载失败，点右上角「重连画面」</p>
+            <p v-if="needsStreamPick">多路实时画面无法同时显示</p>
+            <p v-else-if="imageError">画面加载失败，点右上角「重连画面」</p>
             <p v-else-if="camMode === 'camera' && !camStatus.running">摄像头采集未启动，点下方「启动采集」</p>
             <p v-else>暂无实时画面</p>
-            <span v-if="camMode === 'device'">等待 OpenMV 通过 /api/device/frame 上传实时帧</span>
+            <span v-if="needsStreamPick">请先在顶部选择要接入的数据流，选完这里只显示那一路的画面</span>
+            <span v-else-if="camMode === 'device'">等待 OpenMV 通过 /api/device/frame 上传实时帧</span>
             <span v-else>画面只在内存里流转，不落盘；只有识别到果实才会截图存档</span>
           </div>
 
@@ -77,7 +88,7 @@
               size="small"
               type="primary"
               :loading="camLoading"
-              :disabled="!isAdmin || camStatus.running"
+              :disabled="!isAdmin || camStatus.running || needsStreamPick"
               @click="startCamera"
             >
               启动采集
@@ -113,7 +124,10 @@
               :disabled="!isAdmin || !camStatus.running || !camStatus.video_supported"
               @change="(v) => patchSwitch('record', v)"
             />
-            <span v-if="!isAdmin" class="cam-hint">操作员只能看，启停与开关需要管理员</span>
+            <span v-if="needsStreamPick" class="cam-hint">
+              总管理员请先在顶部选择要接入的数据流，再启动采集
+            </span>
+            <span v-else-if="!isAdmin" class="cam-hint">操作员只能看，启停与开关需要管理员</span>
             <span v-else-if="!camStatus.video_supported" class="cam-hint">
               当前 opencv 写不了 mp4，录像暂不可用
             </span>
@@ -265,6 +279,15 @@ const store = useUserStore()
 const router = useRouter()
 const isAdmin = computed(() => !!store.isAdmin)
 
+// 总管理员跨全部流，但一路 MJPEG 画面只能显示一条流；
+// 没在顶部选流时就是“总览”，此时不挂画面、也不允许起采集，避免和某条流抢摄像头。
+const needsStreamPick = computed(() => !!store.isSuperAdmin && !store.activeStreamId)
+const streamTagText = computed(() => {
+  if (!store.isSuperAdmin) return store.streamName || ''
+  if (!store.activeStreamId) return '总览：全部数据流'
+  return '接入：' + (store.activeStreamName || '数据流 #' + store.activeStreamId)
+})
+
 const chartRef = ref(null)
 let chart = null
 let refreshTimer = null
@@ -331,12 +354,21 @@ function shortTime(value) {
 
 function reloadStream() {
   if (!store.token) return
+  // 总管理员还没选流：不挂任何画面，占位区会提示去顶部选择
+  if (needsStreamPick.value) {
+    streamUrl.value = ''
+    imageError.value = false
+    return
+  }
   imageError.value = false
   // 两种画面源：
   //   /api/device/live   —— 后端自己抓的帧，全程在内存里，不落盘
-  //   /api/device/stream —— 设备端（OpenMV / pc_camera_device.py）上传的 latest.jpg
+  //   /api/device/stream —— 设备端（OpenMV / pc_camera_device.py）上传的帧（按流分目录）
   const path = camMode.value === 'camera' ? '/api/device/live' : '/api/device/stream'
-  streamUrl.value = `${API_BASE}${path}?token=${encodeURIComponent(store.token)}&t=${Date.now()}`
+  // 这张图是 <img src> 直接拉，不走 axios 拦截器，流参数要手动拼
+  const sid = store.isSuperAdmin ? store.activeStreamId : store.userInfo?.stream_id
+  const scope = sid ? `&stream_id=${sid}` : ''
+  streamUrl.value = `${API_BASE}${path}?token=${encodeURIComponent(store.token)}&t=${Date.now()}${scope}`
 }
 
 function onModeChange() {
@@ -349,6 +381,12 @@ function onModeChange() {
 // 采集状态：3 秒轮询一次。只有它有帧了才去接流，
 // 否则会挂一个永远没画面的请求，看着像“卡住了”。
 async function pollCamera() {
+  // 总管理员全量视图下没有“当前那一路”，采集状态一并清空，避免显示成别流的
+  if (needsStreamPick.value) {
+    camStatus.value = {}
+    streamUrl.value = ''
+    return
+  }
   try {
     const res = await deviceApi.cameraStatus()
     const s = res.data || {}
@@ -376,6 +414,11 @@ async function pollCamera() {
 }
 
 async function startCamera() {
+  // 总管理员没选流时后端会直接拒（避免记录落进无主的流），这里先给出明确提示
+  if (needsStreamPick.value) {
+    ElMessage.warning('请先在顶部选择要接入的数据流，再启动采集')
+    return
+  }
   camLoading.value = true
   try {
     const res = await deviceApi.startCamera({
@@ -563,6 +606,15 @@ function scheduleStatsRefresh() {
   }, 2000)
 }
 
+// 推送是否属于“我当前正在看的流”：
+//   总管理员选了流 → 只认这条流；全量视图 → 不过滤（汇总本来就该全收）
+//   一级 / 二级 → 只认自己账号所属的流（设备帧是全局广播，必须靠这个挡掉别流的）
+function matchesCurrentStream(payload) {
+  const expected = store.isSuperAdmin ? store.activeStreamId : store.userInfo?.stream_id
+  if (!expected) return true
+  return !payload?.stream_id || payload.stream_id === expected
+}
+
 function bindSocket() {
   const socket = getSocket()
 
@@ -581,6 +633,7 @@ function bindSocket() {
   // 新分拣记录：直接插到列表头部并本地累加，再延时向服务端校正一次
   socket.on('new_record', (payload) => {
     if (!payload || !payload.id) return
+    if (!matchesCurrentStream(payload)) return
     latest.value = payload
     recent.value = recent.value.filter((item) => item.id !== payload.id)
     recent.value.unshift(payload)
@@ -591,6 +644,7 @@ function bindSocket() {
 
   // 实时帧到达：更新“最近帧”时间；设备上报模式下第一次收到就启动画面
   socket.on('live_frame', (payload) => {
+    if (!matchesCurrentStream(payload)) return
     lastFrameAt.value = payload?.ts || Date.now()
     if (camMode.value === 'device' && !streamUrl.value) reloadStream()
   })
@@ -613,9 +667,24 @@ function onResize() {
   if (chart) chart.resize()
 }
 
+// 顶部切了数据流：把上一路留下来的画面、记录、统计全部清掉再重拉，
+// 否则切过去的第一秒还能看到别条流的数字，很容易被当成“数据串了”
+function onStreamChanged() {
+  streamUrl.value = ''
+  imageError.value = false
+  latest.value = null
+  recent.value = []
+  lastFrameAt.value = null
+  pollDeviceState()
+  pollCamera()
+  loadStats().catch(() => {})
+  loadRecent().catch(() => {})
+}
+
 onMounted(async () => {
   bindSocket()
   window.addEventListener('resize', onResize)
+  window.addEventListener('app:stream-changed', onStreamChanged)
 
   // 设备在线状态：进来问一次，之后 10 秒刷新（判定阈值是 120 秒，太频繁没必要）
   pollDeviceState()
@@ -634,6 +703,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('app:stream-changed', onStreamChanged)
   if (deviceTimer) {
     clearInterval(deviceTimer)
     deviceTimer = null
@@ -683,6 +753,18 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+/* 当前接入流的标签：流名可能较长，超出就省略，别把右边的控件挤走 */
+.stream-tag {
+  max-width: 190px;
+  overflow: hidden;
+}
+
+.stream-tag :deep(.el-tag__content) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .top-row {

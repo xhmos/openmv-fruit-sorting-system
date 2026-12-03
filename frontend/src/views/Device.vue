@@ -205,6 +205,111 @@
       </div>
     </el-card>
 
+    <!-- 机械臂串口扫描 -->
+    <el-card shadow="never" class="card" v-loading="armLoading">
+      <template #header>
+        <div class="head">
+          <div class="head-left">
+            <span class="head-title">机械臂串口</span>
+            <span class="head-sub">
+              {{ armScannedAt ? `扫描时间 ${armScannedAt}` : '尚未扫描' }}
+            </span>
+          </div>
+          <div class="head-right">
+            <el-tag size="small" :type="armPermission.is_admin ? 'success' : 'info'" effect="plain">
+              {{ armPermission.is_admin ? '管理员：可连接/下发' : '操作员：仅查看' }}
+            </el-tag>
+            <el-button
+              type="primary"
+              :loading="armLoading"
+              :disabled="!armPermission.can_scan"
+              @click="scanArm(true)"
+            >
+              扫描机械臂串口
+            </el-button>
+          </div>
+        </div>
+      </template>
+
+      <el-alert
+        v-if="!armPermission.logged_in"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="role-tip"
+        title="尚未登录：请先登录后再扫描自己的机械臂设备"
+      />
+      <el-alert
+        v-else-if="!armPermission.is_admin"
+        type="info"
+        :closable="false"
+        show-icon
+        class="role-tip"
+        title="当前是操作员账号：可以扫描查看串口，但连接设备、保存或下发分拣动作需要管理员权限"
+      />
+
+      <div class="block-title">疑似机械臂 / 控制板</div>
+      <el-table :data="armPorts" border stripe empty-text="未发现疑似机械臂的串口，点右上角重新扫描">
+        <el-table-column label="端口" width="100" align="center">
+          <template #default="{ row }">
+            <span class="mono">{{ row.port || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="name" label="设备名" min-width="220" show-overflow-tooltip />
+        <el-table-column label="芯片" width="120" align="center">
+          <template #default="{ row }">
+            <el-tag v-if="row.chip" size="small" type="warning" effect="plain">{{ row.chip }}</el-tag>
+            <span v-else class="muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="100" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.status === 'OK' ? 'success' : 'info'">{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="hint" label="说明" min-width="180" show-overflow-tooltip />
+        <el-table-column label="连接" width="110" align="center" fixed="right">
+          <template #default="{ row }">
+            <el-button
+              link
+              type="primary"
+              size="small"
+              :disabled="!armPermission.can_connect"
+              @click="quickAdd('serial', row.port)"
+            >
+              保存设备
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="block-title">全部串口</div>
+      <el-table :data="armAllPorts" border stripe size="small" empty-text="没有识别到串口设备">
+        <el-table-column label="端口" width="100" align="center">
+          <template #default="{ row }">
+            <span class="mono">{{ row.port || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="name" label="设备名" min-width="240" show-overflow-tooltip />
+        <el-table-column label="疑似机械臂" width="110" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.arm_like ? 'success' : 'info'" effect="plain">
+              {{ row.arm_like ? '是' : '否' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="tips">
+        <div class="tip-line">
+          <span class="dot"></span>扫描只读取 Windows 设备列表，不打开串口、不发送任何指令，因此不会让机械臂动作。
+        </div>
+        <div class="tip-line">
+          <span class="dot"></span>保存到「我的设备」或下发分拣动作前，请先把机械臂架空、动作角度给小，避免误动作。
+        </div>
+      </div>
+    </el-card>
+
     <el-card shadow="never" class="card">
       <template #header>
         <span class="head-title">接入指引</span>
@@ -445,6 +550,45 @@ async function scan(force = false) {
   }
 }
 
+// ---------- 机械臂串口扫描 ----------
+const armLoading = ref(false)
+const armPorts = ref([])
+const armAllPorts = ref([])
+const armScannedAt = ref('')
+const armPermission = ref({ logged_in: false, is_admin: false, can_scan: false, can_connect: false, role: '' })
+
+// 进页面先取一次当前权限身份：判断能不能扫描、能不能连接
+async function loadArmPermission() {
+  try {
+    const res = await systemApi.armPermission()
+    armPermission.value = res.data || {}
+  } catch (e) {
+    // 401 未登录由路由守卫/拦截器处理，这里兜底置为无权限
+    armPermission.value = { logged_in: false, is_admin: false, can_scan: false, can_connect: false, role: '' }
+  }
+}
+
+async function scanArm(force = false) {
+  // 前端先拦一道：未登录不发请求；真正权限以后端校验为准
+  if (!armPermission.value.can_scan) {
+    ElMessage.warning('当前账号没有扫描权限，请先登录')
+    return
+  }
+  armLoading.value = true
+  try {
+    const res = await systemApi.armPorts(force)
+    const data = res.data || {}
+    armPorts.value = data.arms || []
+    armAllPorts.value = data.all_ports || []
+    armScannedAt.value = data.scanned_at || ''
+    if (data.permission) armPermission.value = data.permission
+  } catch (e) {
+    ElMessage.error('机械臂串口扫描失败：' + (e?.message || '未知错误'))
+  } finally {
+    armLoading.value = false
+  }
+}
+
 // ---------- 已保存设备 ----------
 async function loadSaved() {
   savedLoading.value = true
@@ -607,6 +751,7 @@ async function saveDevice() {
 // 扫描、连接全部交给用户点按钮，避免一进页面就起 PowerShell 枚举、还要等好几秒。
 onMounted(async () => {
   await loadSaved()
+  await loadArmPermission()
 })
 </script>
 

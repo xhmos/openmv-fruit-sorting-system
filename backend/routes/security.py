@@ -12,14 +12,20 @@
 
 from datetime import datetime, timedelta
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import case, func, or_
 
 from config import Config
 from extensions import db
-from models import OperationLog, SecurityEvent, User
-from utils.security import admin_required, write_operation_log
+from models import GROUP_ADMIN, OperationLog, SecurityEvent, SUPER_ADMIN, User
+from utils.security import (
+    current_stream_id,
+    login_required,
+    super_admin_required,
+    write_operation_log,
+)
 from utils.security_guard import EVENT_META, event_label, event_severity
+from utils.system_config import KEY_EVENT_LIMIT, KEY_REGISTER_LIMIT, get_int, set_int
 
 security_bp = Blueprint("security", __name__)
 
@@ -66,7 +72,7 @@ def _event_dict(row):
 
 # ---------------------------------------------------------------- 1. 总览
 @security_bp.get("/overview")
-@admin_required
+@super_admin_required
 def overview():
     # 先把 Nginx 挡掉、没进到应用层的那批探测同步进来（内部有 60 秒节流）
     try:
@@ -241,7 +247,7 @@ def overview():
 
 # ---------------------------------------------------------------- 2. 明细列表
 @security_bp.get("/events")
-@admin_required
+@super_admin_required
 def list_events():
     try:
         page = max(1, int(request.args.get("page", 1)))
@@ -292,7 +298,7 @@ def list_events():
 
 # ---------------------------------------------------------------- 3. 安全体检
 @security_bp.get("/checklist")
-@admin_required
+@super_admin_required
 def checklist():
     """
     配置层面的「体检」：不扫端口、不打接口，只读当前配置判断。
@@ -338,7 +344,10 @@ def checklist():
     def admin_password():
         # 首启密码写在配置里，改没改只有管理员自己知道
         try:
-            names = [u.username for u in User.query.filter_by(role="admin").limit(3).all()]
+            names = [
+                u.username
+                for u in User.query.filter_by(role=SUPER_ADMIN).limit(3).all()
+            ]
         except Exception:
             names = []
         who = "、".join(names) if names else "（未读到管理员账号）"
@@ -385,7 +394,7 @@ def checklist():
 
 # ---------------------------------------------------------------- 4. 清理
 @security_bp.delete("/events")
-@admin_required
+@super_admin_required
 def purge_events():
     """手动清理安全事件，默认删 90 天前的。"""
     try:
@@ -406,20 +415,105 @@ def purge_events():
     return jsonify(code=0, msg=f"已清理 {deleted} 条", data={"deleted": deleted})
 
 
+# ---------------------------------------------------------------- 6. 容量上限配置
+# 取值范围：0 表示不限制；其余为正整数
+REGISTER_LIMIT_RANGE = (0, 1000)
+EVENT_LIMIT_RANGE = (0, 100000)
+
+
+def _parse_limit(raw, lo, hi, label):
+    """把前端传入的上限解析成整数并校验范围，返回 (值, 错误信息)。"""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, f"{label}必须是整数"
+    if not (lo <= value <= hi):
+        return None, f"{label}需在 {lo}~{hi} 之间（0 表示不限制）"
+    return value, None
+
+
+@security_bp.get("/limits")
+@super_admin_required
+def get_limits():
+    """读取整站容量上限：开放注册名额、安全事件条数上限。仅总管理员可见。"""
+    return jsonify(
+        code=0,
+        msg="ok",
+        data={
+            "max_register_streams": get_int(KEY_REGISTER_LIMIT),
+            "security_event_max_rows": get_int(KEY_EVENT_LIMIT),
+            "defaults": {
+                "max_register_streams": Config.MAX_REGISTER_STREAMS,
+                "security_event_max_rows": Config.SECURITY_EVENT_MAX_ROWS,
+            },
+        },
+    )
+
+
+@security_bp.put("/limits")
+@super_admin_required
+def update_limits():
+    """修改整站容量上限，仅总管理员可操作；改完即时生效（缓存同步刷新）。"""
+    payload = request.get_json(silent=True) or {}
+    updates = {}
+
+    if "max_register_streams" in payload:
+        value, err = _parse_limit(
+            payload["max_register_streams"], *REGISTER_LIMIT_RANGE, "注册名额上限"
+        )
+        if err:
+            return jsonify(code=400, msg=err), 400
+        updates[KEY_REGISTER_LIMIT] = value
+
+    if "security_event_max_rows" in payload:
+        value, err = _parse_limit(
+            payload["security_event_max_rows"], *EVENT_LIMIT_RANGE, "安全事件条数上限"
+        )
+        if err:
+            return jsonify(code=400, msg=err), 400
+        updates[KEY_EVENT_LIMIT] = value
+
+    if not updates:
+        return jsonify(code=400, msg="没有可更新的上限项"), 400
+
+    for key, value in updates.items():
+        set_int(key, value)
+    db.session.commit()
+
+    write_operation_log(
+        "修改容量上限",
+        "system_config",
+        ", ".join(f"{k}={v}" for k, v in updates.items()),
+    )
+
+    return jsonify(
+        code=0,
+        msg="已保存",
+        data={
+            "max_register_streams": get_int(KEY_REGISTER_LIMIT),
+            "security_event_max_rows": get_int(KEY_EVENT_LIMIT),
+        },
+    )
+
+
 # ---------------------------------------------------------------- 5. 操作日志
 @security_bp.get("/operations")
-@admin_required
+@login_required
 def list_operations():
     """
     操作日志：「自己人干了什么」。
 
-    和安全事件是两个方向——
-        /events      外面的人想干什么（扫路径、撞密码、越权尝试）
-        /operations  自己人干了什么（改参数、删记录、重置密码、清理日志）
+    权限范围：
+        总管理员 —— 查看全部数据流的操作日志；
+        一级管理员 —— 只看本流的操作日志；
+        二级操作员 —— 无权限查看。
 
     数据来自 operation_log 表，写入靠 utils/security.py 的 write_operation_log，
     跟业务事务一起提交，所以业务失败不会留下假日志。
     """
+    me = g.current_user
+    if me.role not in (SUPER_ADMIN, GROUP_ADMIN):
+        return jsonify(code=403, msg="无权限查看操作日志"), 403
     try:
         page = max(1, int(request.args.get("page", 1)))
         page_size = min(MAX_PAGE_SIZE, max(1, int(request.args.get("page_size", 20))))
@@ -429,6 +523,10 @@ def list_operations():
     days = _days()
     start = _start_of(days)
     stmt = db.select(OperationLog).where(OperationLog.create_time >= start)
+
+    # 一级管理员只看本流日志；总管理员看全部
+    if me.role != SUPER_ADMIN:
+        stmt = stmt.where(OperationLog.stream_id == me.stream_id)
 
     username = (request.args.get("username") or "").strip()[:50]
     if username:

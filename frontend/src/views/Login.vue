@@ -34,6 +34,10 @@
         <el-button type="primary" class="submit-btn" :loading="loading" @click="submit">
           登 录
         </el-button>
+        <div class="register-link">
+          还没有账号？
+          <el-link type="primary" :underline="false" @click="goRegister">注册一级管理员</el-link>
+        </div>
       </el-form>
     </div>
   </div>
@@ -74,6 +78,10 @@ function submit() {
       loading.value = false
     }
   })
+}
+
+function goRegister() {
+  router.push('/register')
 }
 </script>
 
@@ -158,6 +166,13 @@ function submit() {
   height: 44px;
   font-size: 15px;
   letter-spacing: 4px;
+}
+
+.register-link {
+  margin-top: 16px;
+  text-align: center;
+  font-size: 13px;
+  color: #8a97ab;
 }
 
 /* ---------- 手机适配 ---------- */

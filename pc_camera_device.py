@@ -45,6 +45,19 @@ import uuid
 import cv2
 import numpy as np
 
+# 复用板端 arm_link 的组帧 / CLASS 映射逻辑（同目录 openmv_script 下）
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "openmv_script"))
+try:
+    import arm_link
+except ImportError:
+    arm_link = None
+
+# PC 端用 pyserial 走真实串口；没装库时机械臂通道自动关闭，不影响摄像头联调
+try:
+    import serial
+except ImportError:
+    serial = None
+
 # HSV 阈值预设：每个品种可有多段（红色在 H 上跨 0，所以要两段）
 # 注意：这是「演示用」的经验值，实际光照下要自己调，跟板子上的 LAB 阈值是两套体系。
 FRUITS = {
@@ -172,7 +185,24 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="不联网，只本地检测")
     ap.add_argument("--force-fruit", default="", help="检测不到也按该品种上报一次（验证链路用）")
     ap.add_argument("--save-debug", default="", help="把最后一张标注图存到这个路径")
+    ap.add_argument("--arm-port", default="", help="机械臂/主控串口号（如 COM7）；不填则不驱动机械臂")
+    ap.add_argument("--arm-baud", type=int, default=115200, help="机械臂串口波特率，默认 115200")
     args = ap.parse_args()
+
+    # 可选：打开机械臂串口，组帧逻辑与 OpenMV 板端 arm_link 完全一致
+    arm_serial = None
+    if args.arm_port:
+        if serial is None:
+            print("[警告] 未装 pyserial，机械臂通道关闭（pip install pyserial）")
+        elif arm_link is None:
+            print("[警告] 找不到 openmv_script/arm_link.py，机械臂通道关闭")
+        else:
+            try:
+                arm_serial = serial.Serial(args.arm_port, args.arm_baud, timeout=0.2)
+                print("机械臂串口已打开：%s @%d" % (args.arm_port, args.arm_baud))
+            except Exception as exc:
+                print("[警告] 机械臂串口打开失败：%s" % exc)
+                arm_serial = None
 
     # --index 既可以是本地摄像头序号，也可以是手机/IP 摄像头的 MJPEG 地址
     if args.index.isdigit():
@@ -253,6 +283,17 @@ def main():
                 else:
                     report_fail += 1
                     print("[上报失败] %s %s" % (status, body.get("msg")))
+
+                # 同步驱动机械臂：二进制结果帧 + CLASS 回放指令
+                if arm_serial is not None and arm_link is not None:
+                    cx, cy = (det["bbox"][0] + det["bbox"][2] // 2,
+                              det["bbox"][1] + det["bbox"][3] // 2) if det else (0, 0)
+                    arm_serial.write(arm_link.build_color_frame(fruit, result, conf, cx, cy))
+                    class_name = arm_link.CLASS_MAP.get(fruit) or arm_link.CLASS_MAP.get(result, "")
+                    if class_name:
+                        arm_serial.write(arm_link.build_class_text(class_name).encode())
+                        print("[机械臂] 触发 %s（%s/%s）" % (class_name, fruit, result))
+
                 if args.force_fruit:
                     forced_done = True
 
@@ -271,6 +312,11 @@ def main():
         print("\n已手动停止")
     finally:
         cap.release()
+        if arm_serial is not None:
+            try:
+                arm_serial.close()
+            except Exception:
+                pass
         if args.save_debug and last_annotated is not None:
             cv2.imwrite(args.save_debug, last_annotated)
             print("标注图已保存：%s" % args.save_debug)

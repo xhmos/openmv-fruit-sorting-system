@@ -43,19 +43,43 @@ function readCachedToken() {
   return token
 }
 
+// 总管理员「当前接入的数据流」缓存。
+// 为什么要落本地：刷新页面后不应该又退回全量视图，
+// 否则看板上会出现“刚才明明选的是 A 流，刷新后画面变成别处”的错觉。
+function readCachedStreamId() {
+  const raw = localStorage.getItem('activeStreamId')
+  const sid = Number(raw)
+  return raw && Number.isInteger(sid) && sid > 0 ? sid : null
+}
+
 export const useUserStore = defineStore('user', {
   state: () => ({
     // 先算 token 再读 userInfo：token 过期被清掉时，userInfo 也读不到
     token: readCachedToken(),
     userInfo: readCachedUser(),
+    // 仅总管理员使用：null 表示全量视图（只看汇总，不锁某一路画面）
+    activeStreamId: readCachedStreamId(),
+    activeStreamName: localStorage.getItem('activeStreamName') || '',
   }),
 
   getters: {
     // 除了「有没有」，还要确认「过没过期」
     isLogin: (state) => Boolean(state.token) && isTokenUsable(state.token),
-    isAdmin: (state) => state.userInfo?.role === 'admin',
+    // 三级角色：总管理员 / 一级管理员（流内管理员）/ 二级操作员
+    isSuperAdmin: (state) => state.userInfo?.role === 'super_admin',
+    isGroupAdmin: (state) => state.userInfo?.role === 'group_admin',
+    // 兼容旧代码：流内管理员及以上（总管理员 + 一级）
+    isAdmin: (state) =>
+      state.userInfo?.role === 'super_admin' || state.userInfo?.role === 'group_admin',
+    isOperator: (state) => state.userInfo?.role === 'operator',
     username: (state) => state.userInfo?.username || '',
-    roleText: (state) => (state.userInfo?.role === 'admin' ? '管理员' : '操作员'),
+    streamName: (state) => state.userInfo?.stream_name || '',
+    roleText: (state) => {
+      const role = state.userInfo?.role
+      if (role === 'super_admin') return '总管理员'
+      if (role === 'group_admin') return '一级管理员'
+      return '操作员'
+    },
   },
 
   actions: {
@@ -63,6 +87,19 @@ export const useUserStore = defineStore('user', {
       const res = await authApi.login(form)
       this.token = res.data.token
       this.userInfo = res.data.user
+      // 换账号后不能沿用上一个人的接入流，否则会把别流的数据当自己的看
+      this.setActiveStream(null)
+      localStorage.setItem('token', this.token)
+      localStorage.setItem('userInfo', JSON.stringify(this.userInfo))
+      return res.data
+    },
+
+    async register(form) {
+      // 注册一级管理员：接口返回与登录一致的 { token, user }，直接写入登录态
+      const res = await authApi.register(form)
+      this.token = res.data.token
+      this.userInfo = res.data.user
+      this.setActiveStream(null)
       localStorage.setItem('token', this.token)
       localStorage.setItem('userInfo', JSON.stringify(this.userInfo))
       return res.data
@@ -84,9 +121,29 @@ export const useUserStore = defineStore('user', {
       this.clear()
     },
 
+    /**
+     * 设置总管理员当前接入的数据流。
+     * id 为空表示切回“全部数据流”总览：此时不锁画面，只做汇总统计。
+     */
+    setActiveStream(id, name = '') {
+      const sid = Number(id)
+      if (Number.isInteger(sid) && sid > 0) {
+        this.activeStreamId = sid
+        this.activeStreamName = name || ''
+        localStorage.setItem('activeStreamId', String(sid))
+        localStorage.setItem('activeStreamName', this.activeStreamName)
+      } else {
+        this.activeStreamId = null
+        this.activeStreamName = ''
+        localStorage.removeItem('activeStreamId')
+        localStorage.removeItem('activeStreamName')
+      }
+    },
+
     clear() {
       this.token = ''
       this.userInfo = null
+      this.setActiveStream(null)
       localStorage.removeItem('token')
       localStorage.removeItem('userInfo')
     },

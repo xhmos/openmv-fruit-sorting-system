@@ -18,8 +18,12 @@
         <el-button @click="reset">重置</el-button>
 
         <div class="toolbar-right">
+          <el-tag v-if="store.isGroupAdmin" type="info" effect="light" class="count-tag">
+            二级账号 {{ rows.length }} / {{ maxOperators }}
+          </el-tag>
           <el-button type="primary" @click="openCreate">
-            <el-icon class="btn-icon"><Plus /></el-icon>新增用户
+            <el-icon class="btn-icon"><Plus /></el-icon>
+            {{ store.isSuperAdmin ? '新增用户' : '新增二级操作员' }}
           </el-button>
         </div>
       </div>
@@ -29,24 +33,33 @@
       <el-table v-loading="loading" :data="rows" border stripe row-key="id">
         <el-table-column prop="id" label="ID" width="72" />
         <el-table-column prop="username" label="用户名" min-width="140" />
-        <el-table-column label="角色" width="150">
+        <!-- 总管理员可见所属数据流；一级只看本流，无需此列 -->
+        <el-table-column v-if="store.isSuperAdmin" prop="stream_name" label="数据流" min-width="140">
+          <template #default="{ row }">{{ row.stream_name || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="角色" width="130">
           <template #default="{ row }">
+            <!-- 仅总管理员可调整角色；一级视图固定为操作员 -->
             <el-select
+              v-if="store.isSuperAdmin && row.role !== 'super_admin'"
               v-model="row.role"
               size="small"
               :disabled="row.id === myId"
               @change="(value) => changeRole(row, value)"
             >
-              <el-option label="管理员" value="admin" />
+              <el-option label="一级管理员" value="group_admin" />
               <el-option label="操作员" value="operator" />
             </el-select>
+            <el-tag v-else :type="roleTagType(row.role)" size="small" effect="light">
+              {{ roleLabel(row.role) }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="120">
           <template #default="{ row }">
             <el-switch
               v-model="row.is_active"
-              :disabled="row.id === myId"
+              :disabled="row.id === myId || row.role === 'super_admin'"
               active-text="启用"
               inactive-text="禁用"
               inline-prompt
@@ -61,7 +74,7 @@
             <el-button
               link
               type="danger"
-              :disabled="row.id === myId"
+              :disabled="row.id === myId || row.role === 'super_admin'"
               @click="removeRow(row)"
             >
               删除
@@ -85,19 +98,29 @@
     </el-card>
 
     <!-- 新增用户 -->
-    <el-dialog v-model="createVisible" title="新增用户" width="440px" @closed="resetCreateForm">
-      <el-form ref="createRef" :model="createForm" :rules="createRules" label-width="88px">
+    <el-dialog v-model="createVisible" :title="dialogTitle" width="440px" @closed="resetCreateForm">
+      <el-form ref="createRef" :model="createForm" :rules="createRules" label-width="92px">
         <el-form-item label="用户名" prop="username">
           <el-input v-model="createForm.username" placeholder="3~20 位字母、数字或下划线" />
         </el-form-item>
+        <el-form-item v-if="store.isSuperAdmin" label="数据流" prop="stream_id">
+          <el-select v-model="createForm.stream_id" style="width: 100%" placeholder="选择归属数据流">
+            <el-option
+              v-for="s in streams"
+              :key="s.id"
+              :label="s.name"
+              :value="s.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="store.isSuperAdmin" label="角色" prop="role">
+          <el-select v-model="createForm.role" style="width: 100%">
+            <el-option label="一级管理员（流内管理员）" value="group_admin" />
+            <el-option label="操作员（二级）" value="operator" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="初始密码" prop="password">
           <el-input v-model="createForm.password" type="password" show-password placeholder="6~64 位" />
-        </el-form-item>
-        <el-form-item label="角色" prop="role">
-          <el-select v-model="createForm.role" style="width: 100%">
-            <el-option label="操作员（只读查看）" value="operator" />
-            <el-option label="管理员（可管理）" value="admin" />
-          </el-select>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -128,11 +151,14 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Plus } from '@element-plus/icons-vue'
-import { userApi } from '../api'
+import { userApi, streamApi } from '../api'
 import { useUserStore } from '../store/user'
 
 const store = useUserStore()
 const myId = computed(() => store.userInfo?.id)
+
+// 每个数据流最多 4 个二级操作员（与后端 MAX_OPERATORS_PER_STREAM 保持一致）
+const maxOperators = 4
 
 const rows = ref([])
 const total = ref(0)
@@ -140,11 +166,13 @@ const page = ref(1)
 const pageSize = ref(10)
 const keyword = ref('')
 const loading = ref(false)
+const streams = ref([])
 
 const createVisible = ref(false)
 const creating = ref(false)
 const createRef = ref(null)
-const createForm = reactive({ username: '', password: '', role: 'operator' })
+// 一级视图下 role / stream_id 固定，不提交给后端
+const createForm = reactive({ username: '', password: '', role: 'operator', stream_id: null })
 const createRules = {
   username: [
     { required: true, message: '请输入用户名', trigger: 'blur' },
@@ -154,11 +182,11 @@ const createRules = {
       trigger: 'blur',
     },
   ],
+  stream_id: [{ required: true, message: '请选择数据流', trigger: 'change' }],
   password: [
     { required: true, message: '请输入初始密码', trigger: 'blur' },
     { min: 6, max: 64, message: '长度需在 6~64 位之间', trigger: 'blur' },
   ],
-  role: [{ required: true, message: '请选择角色', trigger: 'change' }],
 }
 
 const resetVisible = ref(false)
@@ -171,6 +199,16 @@ const resetRules = {
     { required: true, message: '请输入新密码', trigger: 'blur' },
     { min: 6, max: 64, message: '长度需在 6~64 位之间', trigger: 'blur' },
   ],
+}
+
+const dialogTitle = computed(() => (store.isSuperAdmin ? '新增用户' : '新增二级操作员'))
+
+function roleLabel(role) {
+  return { super_admin: '总管理员', group_admin: '一级管理员', operator: '操作员' }[role] || role
+}
+
+function roleTagType(role) {
+  return { super_admin: 'danger', group_admin: 'primary', operator: 'info' }[role] || 'info'
 }
 
 async function load() {
@@ -191,6 +229,17 @@ async function load() {
     total.value = 0
   } finally {
     loading.value = false
+  }
+}
+
+async function loadStreams() {
+  // 仅总管理员需要数据流下拉
+  if (!store.isSuperAdmin) return
+  try {
+    const res = await streamApi.list()
+    streams.value = res.data.items || []
+  } catch (e) {
+    streams.value = []
   }
 }
 
@@ -218,6 +267,7 @@ function resetCreateForm() {
   createForm.username = ''
   createForm.password = ''
   createForm.role = 'operator'
+  createForm.stream_id = null
   createRef.value?.clearValidate()
 }
 
@@ -231,13 +281,18 @@ async function submitCreate() {
 
   creating.value = true
   try {
-    const res = await userApi.create({ ...createForm })
+    const payload = { username: createForm.username, password: createForm.password }
+    if (store.isSuperAdmin) {
+      payload.role = createForm.role
+      payload.stream_id = createForm.stream_id
+    }
+    const res = await userApi.create(payload)
     ElMessage.success(res.msg || '已创建')
     createVisible.value = false
     page.value = 1
-    await load()
+    await Promise.all([load(), loadStreams()])
   } catch (e) {
-    // 拦截器已提示（重名 409、用户名格式 400 等）
+    // 拦截器已提示（重名 409、数量超限 400、用户名格式 400 等）
   } finally {
     creating.value = false
   }
@@ -295,10 +350,10 @@ async function toggleStatus(row, value) {
 }
 
 async function changeRole(row, value) {
-  const previous = value === 'admin' ? 'operator' : 'admin'
+  const previous = value === 'group_admin' ? 'operator' : 'group_admin'
   try {
     await ElMessageBox.confirm(
-      `把「${row.username}」的角色改为${value === 'admin' ? '管理员' : '操作员'}？`,
+      `把「${row.username}」的角色改为${value === 'group_admin' ? '一级管理员' : '操作员'}？`,
       '角色变更',
       { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' }
     )
@@ -337,7 +392,10 @@ async function removeRow(row) {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  loadStreams()
+})
 </script>
 
 <style scoped>
@@ -360,9 +418,16 @@ onMounted(load)
 
 .toolbar-right {
   margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .btn-icon {
+  margin-right: 4px;
+}
+
+.count-tag {
   margin-right: 4px;
 }
 

@@ -27,6 +27,7 @@ packaging==26.3
 pillow==13.0.0
 PyJWT==2.15.1
 PyMySQL==1.2.3
+pyserial==3.5
 python-dotenv==1.2.4
 python-engineio==4.15.1
 python-socketio==5.18.1

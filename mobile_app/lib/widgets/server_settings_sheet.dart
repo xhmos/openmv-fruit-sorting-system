@@ -106,7 +106,7 @@ class _ServerSettingsSheetState extends State<_ServerSettingsSheet> {
           const Text('服务器地址', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
           const SizedBox(height: 6),
           const Text(
-            '填写运行后端的那台电脑的局域网地址，例如 http://192.168.1.8:5000',
+            '后端服务器地址，公网入口 http://1.15.240.71:4173',
             style: TextStyle(fontSize: 12.5, color: AppColors.subtle, height: 1.5),
           ),
           const SizedBox(height: 16),
@@ -115,7 +115,7 @@ class _ServerSettingsSheetState extends State<_ServerSettingsSheet> {
             keyboardType: TextInputType.url,
             autocorrect: false,
             decoration: const InputDecoration(
-              hintText: 'http://10.153.180.220:5000',
+              hintText: 'http://1.15.240.71:4173',
               prefixIcon: Icon(Icons.dns_outlined),
             ),
             onChanged: (_) => setState(() => _testMessage = null),

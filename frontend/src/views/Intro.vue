@@ -11,6 +11,7 @@
           <button class="link" @click="scrollTo('features')">核心功能</button>
           <button class="link" @click="scrollTo('flow')">工作流程</button>
           <button class="link" @click="scrollTo('stack')">技术栈</button>
+          <button class="link" @click="scrollTo('download')">下载客户端</button>
           <button class="link" @click="scrollTo('repo')">开源地址</button>
         </nav>
         <div class="nav-actions">
@@ -122,6 +123,29 @@
       </div>
     </section>
 
+    <!-- 下载客户端 -->
+    <section id="download" class="section">
+      <div class="section-head">
+        <h2>下载客户端</h2>
+        <p>桌面端作为采集设备接入，手机端作为看板查看；安装后在设置里填好服务器地址与设备令牌即可。</p>
+      </div>
+
+      <div class="dl-grid">
+        <article v-for="d in downloads" :key="d.title" class="dl-card">
+          <div class="dl-icon">
+            <component :is="d.icon" class="card-svg" />
+          </div>
+          <h3>{{ d.title }}</h3>
+          <p>{{ d.desc }}</p>
+          <div class="dl-meta">{{ d.meta }}</div>
+          <a class="btn-primary dl-btn" :href="d.href" :download="d.file" target="_blank" rel="noreferrer">
+            <Download />
+            下载
+          </a>
+        </article>
+      </div>
+    </section>
+
     <!-- 开源仓库 -->
     <section id="repo" class="section section-alt">
       <div class="section-head">
@@ -185,13 +209,36 @@ import {
   DataLine,
   Setting,
   Lock,
+  Cellphone,
+  Download,
 } from '@element-plus/icons-vue'
 import { useUserStore } from '../store/user'
+import { API_BASE } from '../config'
 
 const router = useRouter()
 const store = useUserStore()
 
 const REPO_URL = 'https://github.com/xhmos/openmv-fruit-sorting-system'
+
+// 客户端下载包：统一放在后端 uploads/app 目录，经 /uploads/ 静态托管出去
+const downloads = [
+  {
+    icon: Monitor,
+    title: 'Windows 桌面客户端',
+    desc: '在电脑上拉起本地摄像头与串口，作为设备采集端上报到看板。',
+    meta: 'ZIP · 约 12.3 MB · 解压后运行',
+    href: `${API_BASE}/uploads/app/fruit_desktop_client_windows.zip`,
+    file: 'fruit_desktop_client_windows.zip',
+  },
+  {
+    icon: Cellphone,
+    title: '安卓手机端',
+    desc: '手机安装后作为看板查看实时画面、分拣记录与良品率。',
+    meta: 'APK · 约 54.4 MB · Android 安装包',
+    href: `${API_BASE}/uploads/app/fruit_sorting_mobile.apk`,
+    file: 'fruit_sorting_mobile.apk',
+  },
+]
 
 const features = [
   {
@@ -754,6 +801,61 @@ h2 {
   background: #e9f2ff;
 }
 
+/* ---------------- 下载客户端 ---------------- */
+.dl-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 18px;
+}
+
+.dl-card {
+  background: #ffffff;
+  border: 1px solid #e6edf8;
+  border-radius: 16px;
+  padding: 26px 24px;
+  box-shadow: 0 6px 22px rgba(15, 39, 68, 0.05);
+  display: flex;
+  flex-direction: column;
+}
+
+.dl-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--el-color-primary);
+  background: #eaf2ff;
+  margin-bottom: 16px;
+}
+
+.dl-card h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 650;
+  color: #12294d;
+}
+
+.dl-card p {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  line-height: 1.78;
+  color: #64748b;
+}
+
+.dl-meta {
+  font-size: 12.5px;
+  color: #6b7f99;
+  margin-bottom: 18px;
+}
+
+.dl-btn {
+  margin-top: auto;
+  align-self: flex-start;
+  text-decoration: none;
+}
+
 /* ---------------- 开源仓库 ---------------- */
 .repo-card {
   display: flex;
@@ -942,7 +1044,8 @@ h2 {
   }
 
   .cards,
-  .steps {
+  .steps,
+  .dl-grid {
     grid-template-columns: 1fr;
   }
 

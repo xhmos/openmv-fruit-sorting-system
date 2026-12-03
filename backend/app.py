@@ -14,18 +14,18 @@ logger = logging.getLogger(__name__)
 
 
 def _seed_admin(app):
-    """首次启动创建默认管理员，已存在就跳过（幂等）。"""
-    from models import User
+    """首次启动创建默认总管理员，已存在就跳过（幂等）。"""
+    from models import SUPER_ADMIN, User
 
     username = app.config["DEFAULT_ADMIN_USER"]
     if User.query.filter_by(username=username).first():
         return
-    user = User(username=username, role="admin", is_active=True)
+    user = User(username=username, role=SUPER_ADMIN, is_active=True, stream_id=None)
     user.set_password(app.config["DEFAULT_ADMIN_PASSWORD"])
     db.session.add(user)
     db.session.commit()
     # 不把密码打进日志：日志文件可能被拷走
-    logger.info("已创建默认管理员：%s（请尽快修改默认密码）", username)
+    logger.info("已创建默认总管理员：%s（请尽快修改默认密码）", username)
 
 
 def create_app():
@@ -72,7 +72,9 @@ def create_app():
     from routes.setting import setting_bp
     from routes.system import system_bp
     from routes.train import train_bp
+    from routes.arm import arm_bp
     from routes.user import user_bp
+    from routes.stream import stream_bp
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(device_bp, url_prefix="/api/device")
@@ -81,13 +83,19 @@ def create_app():
     app.register_blueprint(setting_bp, url_prefix="/api/setting")
     app.register_blueprint(system_bp, url_prefix="/api/system")
     app.register_blueprint(train_bp, url_prefix="/api/train")
+    app.register_blueprint(arm_bp, url_prefix="/api/arm")
     app.register_blueprint(user_bp, url_prefix="/api/user")
+    app.register_blueprint(stream_bp, url_prefix="/api/stream")
 
     # ---------- 上传图片的访问入口 ----------
     @app.get("/uploads/<path:filename>")
     def uploaded_file(filename):
         # send_from_directory 内部做了路径穿越防护
-        return send_from_directory(app.config["UPLOAD_FOLDER"], filename, max_age=60)
+        resp = send_from_directory(app.config["UPLOAD_FOLDER"], filename, max_age=60)
+        # 安卓安装包默认会被识别成 octet-stream，覆盖为 apk 专用 MIME，手机端可直接调起安装
+        if filename.lower().endswith(".apk"):
+            resp.headers["Content-Type"] = "application/vnd.android.package-archive"
+        return resp
 
     # ---------- 统一错误响应 ----------
     @app.errorhandler(413)
@@ -130,12 +138,22 @@ def create_app():
             logger.warning("SocketIO 拒绝连接：账号不存在或已被禁用")
             return False
 
+        # 按角色 / 数据流加入对应房间，新记录只推给同流与总管理员
+        from flask_socketio import join_room
+        from utils.realtime import rooms_for_user
+
+        for room in rooms_for_user(user):
+            join_room(room)
         logger.info("SocketIO 已连接：%s (%s)", user.username, user.role)
         return True
 
     # ---------- 建表 + 初始数据 ----------
     with app.app_context():
         db.create_all()
+        # 多数据流结构迁移：补归属列、建默认流、回填历史数据、旧角色升级
+        from utils.tenant_migrate import run_tenant_migration
+
+        run_tenant_migration()
         _seed_admin(app)
 
     logger.info("应用初始化完成，跨域白名单：%s", ", ".join(app.config["CORS_ORIGINS"]))

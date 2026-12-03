@@ -5,14 +5,21 @@ import os
 from datetime import datetime, timedelta
 from io import BytesIO
 
-from flask import Blueprint, jsonify, request, send_file
+from flask import Blueprint, g, jsonify, request, send_file
 from sqlalchemy import case, func
 
 from config import Config
 from extensions import db
-from models import SortRecord
+from models import SortRecord, SUPER_ADMIN
 from utils.export_excel import build_records_workbook
-from utils.security import admin_required, login_required, write_operation_log
+from utils.security import (
+    admin_required,
+    apply_stream_scope,
+    current_stream_id,
+    ensure_same_stream,
+    login_required,
+    write_operation_log,
+)
 
 record_bp = Blueprint("record", __name__)
 
@@ -70,6 +77,14 @@ def _remove_image(rel_path):
             pass
 
 
+def _scope_record_query(query):
+    """统计查询按当前用户所属数据流过滤；总管理员不过滤。"""
+    sid = current_stream_id()
+    if sid is not None:
+        query = query.filter(SortRecord.stream_id == sid)
+    return query
+
+
 @record_bp.get("/list")
 @login_required
 def list_records():
@@ -80,6 +95,7 @@ def list_records():
         return jsonify(code=400, msg="分页参数不合法"), 400
 
     stmt = _apply_filters(db.select(SortRecord), request.args)
+    stmt = apply_stream_scope(stmt, SortRecord)
     stmt = stmt.order_by(SortRecord.create_time.desc(), SortRecord.id.desc())
 
     page_obj = db.paginate(stmt, page=page, per_page=page_size, error_out=False)
@@ -112,13 +128,13 @@ def stats():
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     today_total = (
-        db.session.query(func.count(SortRecord.id))
+        _scope_record_query(db.session.query(func.count(SortRecord.id)))
         .filter(SortRecord.create_time >= today_start)
         .scalar()
         or 0
     )
     today_good = (
-        db.session.query(func.count(SortRecord.id))
+        _scope_record_query(db.session.query(func.count(SortRecord.id)))
         .filter(SortRecord.create_time >= today_start, SortRecord.result == "good")
         .scalar()
         or 0
@@ -140,10 +156,12 @@ def stats():
 
     bucket_expr = func.date_format(SortRecord.create_time, sql_fmt).label("bucket")
     rows = (
-        db.session.query(
-            bucket_expr,
-            func.count(SortRecord.id),
-            func.sum(case((SortRecord.result == "good", 1), else_=0)),
+        _scope_record_query(
+            db.session.query(
+                bucket_expr,
+                func.count(SortRecord.id),
+                func.sum(case((SortRecord.result == "good", 1), else_=0)),
+            )
         )
         .filter(SortRecord.create_time >= start)
         .group_by(bucket_expr)
@@ -162,7 +180,9 @@ def stats():
 
     # ---------- 品种分布 ----------
     by_type = (
-        db.session.query(SortRecord.fruit_type, func.count(SortRecord.id))
+        _scope_record_query(
+            db.session.query(SortRecord.fruit_type, func.count(SortRecord.id))
+        )
         .filter(SortRecord.create_time >= today_start)
         .group_by(SortRecord.fruit_type)
         .order_by(func.count(SortRecord.id).desc())
@@ -197,6 +217,9 @@ def delete_record(record_id):
     record = db.session.get(SortRecord, record_id)
     if record is None:
         return jsonify(code=404, msg="记录不存在"), 404
+    record, error = ensure_same_stream(record)
+    if error:
+        return error
 
     img_path = record.img_path
     db.session.delete(record)
@@ -222,6 +245,11 @@ def batch_delete():
         return jsonify(code=400, msg="ids 必须是整数"), 400
 
     records = db.session.query(SortRecord).filter(SortRecord.id.in_(ids)).all()
+    # 非总管理员只能删除本流记录，跨流记录直接剔除
+    if g.current_user.role != SUPER_ADMIN:
+        records = [r for r in records if r.stream_id == g.current_user.stream_id]
+    if not records:
+        return jsonify(code=404, msg="没有可删除的记录"), 404
     img_paths = [r.img_path for r in records]
     for record in records:
         db.session.delete(record)
@@ -239,6 +267,7 @@ def batch_delete():
 def export_records():
     """管理员导出全部报表，筛选条件和列表页一致。"""
     stmt = _apply_filters(db.select(SortRecord), request.args)
+    stmt = apply_stream_scope(stmt, SortRecord)
     stmt = stmt.order_by(SortRecord.create_time.desc()).limit(MAX_EXPORT_ROWS)
     records = db.session.execute(stmt).scalars().all()
 

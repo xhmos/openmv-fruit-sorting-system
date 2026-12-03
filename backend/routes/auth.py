@@ -2,12 +2,13 @@
 """认证接口：登录 / 当前用户 / 头像 / 退出。"""
 
 import os
+import re
 
 from flask import Blueprint, g, jsonify, request
 
 from config import Config
 from extensions import db, limiter
-from models import User
+from models import GROUP_ADMIN, Stream, User
 from utils.security import (
     generate_token,
     is_valid_username,
@@ -17,8 +18,16 @@ from utils.security import (
     write_operation_log,
 )
 from utils.security_guard import record_event
+from utils.system_config import KEY_REGISTER_LIMIT, get_int
 
 auth_bp = Blueprint("auth", __name__)
+
+# 数据流名称：2~30 位中文、字母、数字、下划线、横线或空格
+STREAM_NAME_RE = re.compile(r"^[一-龥A-Za-z0-9_\-\s]{2,30}$")
+
+
+def _is_valid_stream_name(name: str) -> bool:
+    return bool(name) and bool(STREAM_NAME_RE.match(name))
 
 
 @auth_bp.post("/login")
@@ -52,6 +61,66 @@ def login():
         msg="登录成功",
         data={"token": generate_token(user), "user": user.to_dict()},
     )
+
+
+@auth_bp.post("/register")
+@limiter.limit("5 per minute")  # 注册限流：防止批量刷账号
+def register():
+    """
+    注册一级管理员（数据流管理员）。
+
+    提交账号、密码、数据流名称后立即生效：
+        · 新建一条独立数据流；
+        · 注册账号作为该流唯一的一级管理员；
+        · 登录后只能看到和管理本流数据，可再创建不超过 4 个二级操作员。
+    """
+    payload = request.get_json(silent=True) or {}
+    username = sanitize_text(payload.get("username"), 50)
+    password = payload.get("password")
+    stream_name = sanitize_text(payload.get("stream_name"), 30).strip()
+
+    if not is_valid_username(username):
+        return jsonify(code=400, msg="用户名只能是 3~20 位字母、数字或下划线"), 400
+    if not isinstance(password, str) or not (6 <= len(password) <= 64):
+        return jsonify(code=400, msg="密码长度需在 6~64 位之间"), 400
+    if not _is_valid_stream_name(stream_name):
+        return jsonify(code=400, msg="数据流名称需为 2~30 位中文、字母、数字、下划线或横线"), 400
+    if db.session.query(User).filter_by(username=username).first():
+        return jsonify(code=409, msg="用户名已存在"), 409
+    if db.session.query(Stream).filter_by(name=stream_name).first():
+        return jsonify(code=409, msg="该数据流名称已存在"), 409
+
+    # 注册总量封顶：统计「已绑定一级管理员」的数据流数量（系统默认流 owner_id 为空，不计入名额）。
+    # 达到上限后拒绝新注册，防止被刷出大量账号 / 数据流把数据库撑爆；0 表示不限制。
+    # 上限值由总管理员在安全中心配置，未配置时回退 Config 默认值。
+    max_streams = get_int(KEY_REGISTER_LIMIT)
+    if max_streams > 0:
+        owned_count = (
+            db.session.query(Stream).filter(Stream.owner_id.isnot(None)).count()
+        )
+        if owned_count >= max_streams:
+            return jsonify(code=403, msg="系统注册名额已满，请联系管理员开通"), 403
+
+    # 同一事务里建数据流 + 一级管理员，避免出现「有流无人」或「有人无流」的中间态
+    stream = Stream(name=stream_name, note="注册创建", is_active=True)
+    db.session.add(stream)
+    db.session.flush()
+
+    user = User(username=username, role=GROUP_ADMIN, is_active=True, stream_id=stream.id)
+    user.set_password(password)
+    db.session.add(user)
+    db.session.flush()
+    # 回填流的一级管理员 id，形成双向关联
+    stream.owner_id = user.id
+
+    write_operation_log("注册数据流", username, f"stream={stream_name}")
+    db.session.commit()
+
+    return jsonify(
+        code=0,
+        msg="注册成功",
+        data={"token": generate_token(user), "user": user.to_dict()},
+    ), 201
 
 
 @auth_bp.get("/me")

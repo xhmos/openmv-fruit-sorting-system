@@ -29,11 +29,19 @@
           <el-icon><SetUp /></el-icon>
           <template #title>参数配置</template>
         </el-menu-item>
+        <el-menu-item index="/train-guide">
+          <el-icon><Reading /></el-icon>
+          <template #title>训练指南</template>
+        </el-menu-item>
         <el-menu-item index="/device">
           <el-icon><Connection /></el-icon>
           <template #title>设备连接</template>
         </el-menu-item>
-        <el-menu-item v-if="store.isAdmin" index="/security">
+        <el-menu-item index="/arm-template">
+          <el-icon><Operation /></el-icon>
+          <template #title>动作模板</template>
+        </el-menu-item>
+        <el-menu-item v-if="store.isSuperAdmin" index="/security">
           <el-icon><Lock /></el-icon>
           <template #title>安全中心</template>
         </el-menu-item>
@@ -68,6 +76,26 @@
         </div>
 
         <div class="topbar-right">
+          <!-- 总管理员跨全部数据流，但实时画面 / 采集服务物理上只能跟一路走。
+               这里给一个明确的“接入哪条流”的选择，选完整个系统都只看这条流，
+               避免 A 流画面被 B 流帧覆盖、统计混在一起。 -->
+          <el-select
+            v-if="store.isSuperAdmin"
+            v-model="streamChoice"
+            class="stream-select"
+            size="small"
+            :loading="streamLoading"
+            placeholder="选择要接入的数据流"
+            @change="onStreamChange"
+          >
+            <el-option :value="0" label="全部数据流（只看汇总）" />
+            <el-option
+              v-for="s in streams"
+              :key="s.id"
+              :value="s.id"
+              :label="s.name"
+            />
+          </el-select>
           <el-tag
             class="role-tag"
             :type="store.isAdmin ? 'primary' : 'info'"
@@ -75,6 +103,15 @@
             size="small"
           >
             {{ store.roleText }}
+          </el-tag>
+          <el-tag
+            v-if="!store.isSuperAdmin && store.streamName"
+            class="role-tag"
+            type="success"
+            effect="light"
+            size="small"
+          >
+            {{ store.streamName }}
           </el-tag>
           <el-dropdown trigger="click" @command="onCommand">
             <span class="user-name">
@@ -109,7 +146,9 @@ import {
   Monitor,
   Tickets,
   SetUp,
+  Reading,
   Connection,
+  Operation,
   Lock,
   Document,
   UserFilled,
@@ -120,11 +159,62 @@ import {
   ArrowDown,
 } from '@element-plus/icons-vue'
 import { useUserStore } from '../store/user'
+import { streamApi } from '../api'
 import { uploadUrl } from '../config'
 
 const route = useRoute()
 const router = useRouter()
 const store = useUserStore()
+
+// ---------- 总管理员：当前接入的数据流 ----------
+// 0 是“全部”，因为 el-select 里 null 不好当选项值
+const streams = ref([])
+const streamLoading = ref(false)
+const streamChoice = ref(store.activeStreamId || 0)
+
+async function loadStreams() {
+  if (!store.isSuperAdmin) return
+  streamLoading.value = true
+  try {
+    const res = await streamApi.list()
+    streams.value = (res.data?.items || []).filter((s) => s.is_active)
+    // 本地记住的流如果已经被删 / 停用，直接退回总览，不让界面停在一个不存在的流上
+    if (store.activeStreamId && !streams.value.some((s) => s.id === store.activeStreamId)) {
+      applyStream(null, '')
+    }
+  } catch (e) {
+    // 拉不到列表就保持当前选择，别把已经能用的页面打断
+  } finally {
+    streamLoading.value = false
+  }
+}
+
+function applyStream(id, name) {
+  store.setActiveStream(id, name)
+  streamChoice.value = store.activeStreamId || 0
+  // 通知当前页面重新拉数据、重挂实时画面
+  window.dispatchEvent(
+    new CustomEvent('app:stream-changed', { detail: { streamId: store.activeStreamId } })
+  )
+}
+
+function onStreamChange(value) {
+  if (value === 0) {
+    applyStream(null, '')
+    ElMessage.success('已切换到全部数据流（总览）')
+    return
+  }
+  const target = streams.value.find((s) => s.id === value)
+  applyStream(value, target?.name || '')
+  ElMessage.success(`已接入数据流「${target?.name || value}」`)
+}
+
+// 拦截器发现选中的流已停用时会发这个事件，这里同步回总览
+function onStreamInvalid(event) {
+  if (!event?.detail?.invalid) return
+  store.setActiveStream(null)
+  streamChoice.value = 0
+}
 
 // 顶部也显示头像，没传过就回到账号首字母
 const avatarSrc = computed(() => {
@@ -168,17 +258,20 @@ watch(
 onMounted(() => {
   syncViewport()
   window.addEventListener('resize', syncViewport)
+  window.addEventListener('app:stream-changed', onStreamInvalid)
+  loadStreams()
 
   // 有令牌但没有用户信息（例如只清了本地缓存里的 userInfo），补一次查询，
   // 否则整站会显示成「操作员 ?」，管理员菜单也会消失。
   // 令牌真的失效时，这个请求会 401，由拦截器统一踢回登录页。
   if (store.token && !store.userInfo) {
-    store.refreshMe().catch(() => {})
+    store.refreshMe().then(() => loadStreams()).catch(() => {})
   }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', syncViewport)
+  window.removeEventListener('app:stream-changed', onStreamInvalid)
 })
 
 async function onCommand(command) {
@@ -315,6 +408,11 @@ async function onCommand(command) {
   gap: 16px;
 }
 
+/* 总管理员的数据流选择器：固定宽度，避免流名长短把顶栏挤变形 */
+.stream-select {
+  width: 190px;
+}
+
 .user-name {
   display: inline-flex;
   align-items: center;
@@ -388,6 +486,11 @@ async function onCommand(command) {
 
   .topbar-right {
     gap: 8px;
+  }
+
+  /* 手机上顶栏空间紧，选择器收窄，流名超长时省略 */
+  .stream-select {
+    width: 118px;
   }
 
   /* 顶栏只留头像，腾出宽度给标题 */
